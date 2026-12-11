@@ -64,37 +64,80 @@ enum MacroStepOutcome<'node, P> {
     },
 }
 
-/// Resolves `target_index` inside `nodes` in a `const` context without slice indexing.
+/// Reconstructs a `usize` from a `u32` bit-by-bit in `const` context without `as` casts.
+const fn u32_to_usize(value: u32) -> Option<usize> {
+    let mut reconstructed: usize = 0;
+    let mut bit_index: u32 = 0;
+    while bit_index < 32 {
+        let bit_mask: u32 = match 1_u32.checked_shl(bit_index) {
+            Some(mask) => mask,
+            None => return None,
+        };
+        if (value & bit_mask) != 0 {
+            let target_mask: usize = match 1_usize.checked_shl(bit_index) {
+                Some(mask) => mask,
+                None => return None,
+            };
+            reconstructed |= target_mask;
+        }
+        bit_index = match bit_index.checked_add(1) {
+            Some(next_bit) => next_bit,
+            None => break,
+        };
+    }
+    Some(reconstructed)
+}
+
+/// Reconstructs a `u32` from a `usize` bit-by-bit in `const` context without `as` casts.
+const fn usize_to_u32(value: usize) -> Option<u32> {
+    let mut reconstructed: u32 = 0;
+    let mut bit_index: u32 = 0;
+    while bit_index < usize::BITS {
+        let bit_mask: usize = match 1_usize.checked_shl(bit_index) {
+            Some(mask) => mask,
+            None => return None,
+        };
+        if (value & bit_mask) != 0 {
+            let target_mask: u32 = match 1_u32.checked_shl(bit_index) {
+                Some(mask) => mask,
+                None => return None,
+            };
+            reconstructed |= target_mask;
+        }
+        bit_index = match bit_index.checked_add(1) {
+            Some(next_bit) => next_bit,
+            None => break,
+        };
+    }
+    Some(reconstructed)
+}
+
+/// Builds an out-of-bounds root index error from `nodes_len` and `target_index`.
+const fn invalid_root_error(nodes_len: usize, target_index: NodeIndex) -> GateError {
+    match usize_to_u32(nodes_len) {
+        Some(node_count) => {
+            GateError::InvalidRootIndex { root_index: target_index.get(), node_count }
+        }
+        None => GateError::CountOverflow,
+    }
+}
+
+/// Resolves `target_index` inside `nodes` in O(1) `const` context without slice indexing.
 const fn const_lookup_node<P>(
     nodes: &[GateNode<P>],
     target_index: NodeIndex,
 ) -> Result<&GateNode<P>, GateError> {
-    let mut remaining_nodes: &[GateNode<P>] = nodes;
-    let mut steps_left: u32 = target_index.get();
-    let mut visited_count: u32 = 0;
-    while let Some((head_node, tail_nodes)) = remaining_nodes.split_first() {
-        if steps_left == 0 {
-            return Ok(head_node);
-        }
-        match steps_left.checked_sub(1) {
-            Some(next_steps) => {
-                steps_left = next_steps;
-            }
-            None => {
-                break;
-            }
-        }
-        match visited_count.checked_add(1) {
-            Some(next_count) => {
-                visited_count = next_count;
-            }
-            None => {
-                return Err(GateError::CountOverflow);
-            }
-        }
-        remaining_nodes = tail_nodes;
+    let target_usize: usize = match u32_to_usize(target_index.get()) {
+        Some(converted) => converted,
+        None => return Err(invalid_root_error(nodes.len(), target_index)),
+    };
+    match nodes.split_at_checked(target_usize) {
+        Some((_prefix, suffix)) => match suffix.split_first() {
+            Some((node_ref, _tail)) => Ok(node_ref),
+            None => Err(invalid_root_error(nodes.len(), target_index)),
+        },
+        None => Err(invalid_root_error(nodes.len(), target_index)),
     }
-    Err(GateError::InvalidRootIndex { root_index: target_index.get(), node_count: visited_count })
 }
 
 /// Computes the next iterative step after evaluating a binary operator's left operand.
@@ -136,9 +179,9 @@ const fn const_step_after_left<P>(
         GateNode::Xor(_left_index, _right_index) | GateNode::Xnor(_left_index, _right_index) => {
             None
         }
-        GateNode::True | GateNode::False => return Err(GateError::EmptyArena),
-        GateNode::Leaf(_leaf_ref) => return Err(GateError::EmptyArena),
-        GateNode::Not(_child_index) => return Err(GateError::EmptyArena),
+        GateNode::True | GateNode::False => return Err(GateError::InternalInvariant),
+        GateNode::Leaf(_leaf_ref) => return Err(GateError::InternalInvariant),
+        GateNode::Not(_child_index) => return Err(GateError::InternalInvariant),
     };
     match short_circuit {
         Some(outcome) => Ok(MacroStepOutcome::Pop(outcome)),
@@ -177,9 +220,9 @@ const fn const_step_after_right<P>(
         GateNode::Xnor(_left_index, _right_index) => {
             Ok(MacroStepOutcome::Pop(left_value == right_value))
         }
-        GateNode::True | GateNode::False => Err(GateError::EmptyArena),
-        GateNode::Leaf(_leaf_ref) => Err(GateError::EmptyArena),
-        GateNode::Not(_child_index) => Err(GateError::EmptyArena),
+        GateNode::True | GateNode::False => Err(GateError::InternalInvariant),
+        GateNode::Leaf(_leaf_ref) => Err(GateError::InternalInvariant),
+        GateNode::Not(_child_index) => Err(GateError::InternalInvariant),
     }
 }
 
@@ -217,12 +260,12 @@ const fn const_step_frame<P>(
         }
         MacroEvalStage::ApplyNot => match child_result {
             Some(child_value) => Ok(MacroStepOutcome::Pop(!child_value)),
-            None => Err(GateError::EmptyArena),
+            None => Err(GateError::InternalInvariant),
         },
         MacroEvalStage::AfterLeft { right } => {
             let left_value: bool = match child_result {
                 Some(value) => value,
-                None => return Err(GateError::EmptyArena),
+                None => return Err(GateError::InternalInvariant),
             };
             let current_node: &GateNode<P> = match const_lookup_node(nodes, frame.node_index) {
                 Ok(node_ref) => node_ref,
@@ -233,7 +276,7 @@ const fn const_step_frame<P>(
         MacroEvalStage::AfterRight { left_value } => {
             let right_value: bool = match child_result {
                 Some(value) => value,
-                None => return Err(GateError::EmptyArena),
+                None => return Err(GateError::InternalInvariant),
             };
             let current_node: &GateNode<P> = match const_lookup_node(nodes, frame.node_index) {
                 Ok(node_ref) => node_ref,
@@ -319,7 +362,7 @@ pub const fn const_next_leaf<'node, P>(
             });
         };
         let Some((top_frame, _lower_frames)) = active_frames.split_last_mut() else {
-            return Err(GateError::EmptyArena);
+            return Err(GateError::InternalInvariant);
         };
         let step_outcome: MacroStepOutcome<'node, P> =
             match const_step_frame(nodes, *top_frame, *child_result) {
@@ -402,8 +445,126 @@ macro_rules! define_const_gate_evaluator {
             }
             match child_result {
                 Some(final_value) => Ok(final_value),
-                None => Err($crate::GateError::EmptyArena),
+                None => Err($crate::GateError::InternalInvariant),
             }
+        }
+    };
+}
+
+/// Declares a `const fn` policy selector over a consumer's typed domain leaf enum `P` and outcome `O`.
+///
+/// Because stable Rust 1.95.0 does not support `const` trait methods, this macro generates
+/// a concrete iterative `const fn` that evaluates a [`crate::PolicyRef`] in rule order using
+/// an exhaustive consumer `match` expression.
+#[macro_export]
+macro_rules! define_const_policy_selector {
+    (
+        $vis:vis const fn $fn_name:ident<$policy_lt:lifetime>(
+            $policy_arg:ident : &$policy_ref_lt:lifetime $($policy_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty, $outcome_ty:ty>,
+            $ctx_arg:ident : &$ctx_ty:ty $(,)?
+        ) -> Result<(&$ret_lt:lifetime $ret_outcome_ty:ty, $($source_path:ident)::+), $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $vis const fn $fn_name<$policy_lt>(
+            $policy_arg: &$policy_ref_lt $crate::PolicyRef<$arena_lt, $leaf_ty, $outcome_ty>,
+            $ctx_arg: &$ctx_ty,
+        ) -> Result<(&$ret_lt $ret_outcome_ty, $crate::SelectionSource), $crate::GateError> {
+            $crate::define_const_policy_selector!(
+                @select_with_source
+                $policy_arg,
+                $leaf_ty,
+                $outcome_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
+        }
+    };
+    (
+        $vis:vis const fn $fn_name:ident<$policy_lt:lifetime>(
+            $policy_arg:ident : &$policy_ref_lt:lifetime $($policy_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty, $outcome_ty:ty>,
+            $ctx_arg:ident : &$ctx_ty:ty $(,)?
+        ) -> Result<&$ret_lt:lifetime $ret_outcome_ty:ty, $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $vis const fn $fn_name<$policy_lt>(
+            $policy_arg: &$policy_ref_lt $crate::PolicyRef<$arena_lt, $leaf_ty, $outcome_ty>,
+            $ctx_arg: &$ctx_ty,
+        ) -> Result<&$ret_lt $ret_outcome_ty, $crate::GateError> {
+            match $crate::define_const_policy_selector!(
+                @select_with_source
+                $policy_arg,
+                $leaf_ty,
+                $outcome_ty,
+                $leaf_pat,
+                $leaf_expr
+            ) {
+                Ok((outcome, _selection_source)) => Ok(outcome),
+                Err(gate_error) => Err(gate_error),
+            }
+        }
+    };
+    (
+        @select_with_source
+        $policy_arg:ident,
+        $leaf_ty:ty,
+        $outcome_ty:ty,
+        $leaf_pat:ident,
+        $leaf_expr:expr
+    ) => {
+        'select_policy: {
+            let nodes: &[$crate::GateNode<$leaf_ty>] = $policy_arg.as_const_nodes();
+            let max_depth: u16 = $policy_arg.max_depth();
+            let mut stack: [$crate::macros::MacroEvalFrame; $crate::HARD_STACK_CAP] =
+                [$crate::macros::MacroEvalFrame::EMPTY; $crate::HARD_STACK_CAP];
+            let mut remaining_rules: &[$crate::PolicyRule<$outcome_ty>] =
+                $policy_arg.as_const_rules();
+            let mut rule_index: usize = 0;
+            while let Some((rule, tail_rules)) = remaining_rules.split_first() {
+                let mut stack_len: usize = match $crate::macros::const_init_eval(
+                    nodes,
+                    max_depth,
+                    rule.gate_root,
+                    &mut stack,
+                ) {
+                    Ok(initial_len) => initial_len,
+                    Err(gate_error) => break 'select_policy Err(gate_error),
+                };
+                let mut child_result: Option<bool> = None;
+                while let Some(leaf_ref) = match $crate::macros::const_next_leaf(
+                    nodes,
+                    max_depth,
+                    &mut stack,
+                    &mut stack_len,
+                    &mut child_result,
+                ) {
+                    Ok(maybe_leaf) => maybe_leaf,
+                    Err(gate_error) => break 'select_policy Err(gate_error),
+                } {
+                    let leaf_result: bool = {
+                        let $leaf_pat: &$leaf_ty = leaf_ref;
+                        $leaf_expr
+                    };
+                    child_result = Some(leaf_result);
+                }
+                let matched: bool = match child_result {
+                    Some(final_value) => final_value,
+                    None => break 'select_policy Err($crate::GateError::InternalInvariant),
+                };
+                if matched {
+                    break 'select_policy Ok((
+                        &rule.outcome,
+                        $crate::SelectionSource::Rule(rule_index),
+                    ));
+                }
+                rule_index = match rule_index.checked_add(1) {
+                    Some(next_index) => next_index,
+                    None => break 'select_policy Err($crate::GateError::CountOverflow),
+                };
+                remaining_rules = tail_rules;
+            }
+            Ok(($policy_arg.fallback(), $crate::SelectionSource::Fallback))
         }
     };
 }

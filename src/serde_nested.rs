@@ -1,18 +1,13 @@
 //! Human-readable nested expression `serde` format validating directly into flat arenas.
 
-use alloc::vec::Vec;
-use core::fmt;
-use core::marker::PhantomData;
 use core::num::TryFromIntError;
 
-use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{Error as SerError, SerializeMap, SerializeSeq, SerializeStruct};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 
-use crate::arena::{Gate, OwnedGate};
-use crate::builder::GateBuilder;
-use crate::models::{GateError, GateNode, HARD_STACK_CAP, NodeIndex, ValidationLimits};
-use crate::policy::{OwnedPolicy, Policy, PolicyRule};
+use crate::arena::Gate;
+use crate::models::{DEFAULT_MAX_SERIALIZED_NODES, GateError, GateNode, HARD_STACK_CAP, NodeIndex};
+use crate::policy::{Policy, PolicyRule};
 
 /// Serializes any [`Gate`] as a human-readable nested expression tree (iterative, zero recursion).
 impl<P, Storage> Serialize for Gate<P, Storage>
@@ -27,25 +22,11 @@ where
         if usize::from(self.depth()) > HARD_STACK_CAP {
             return Err(SerError::custom(stack_capacity_error(self.depth())));
         }
+        let _expanded_count: u32 =
+            count_expanded_nodes(self.nodes(), self.root(), 0, DEFAULT_MAX_SERIALIZED_NODES)
+                .map_err(SerError::custom)?;
         let root_node: NestedNode<'_, P> = NestedNode { nodes: self.nodes(), index: self.root() };
         root_node.serialize(serializer)
-    }
-}
-
-/// Deserializes a human-readable nested expression (including `all`/`any` sugar) directly into a validated [`OwnedGate`].
-impl<'de, P> Deserialize<'de> for OwnedGate<P>
-where
-    P: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
-        let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
-        let root: NodeIndex =
-            NestedExprSeed { builder: &mut builder, limits, depth: 1 }.deserialize(deserializer)?;
-        builder.build(root).map_err(DeError::custom)
     }
 }
 
@@ -64,6 +45,9 @@ where
         if usize::from(self.max_depth()) > HARD_STACK_CAP {
             return Err(SerError::custom(stack_capacity_error(self.max_depth())));
         }
+        let _expanded_count: u32 =
+            count_policy_expanded_nodes(self.nodes(), self.rules(), DEFAULT_MAX_SERIALIZED_NODES)
+                .map_err(SerError::custom)?;
         let mut state: S::SerializeStruct = serializer.serialize_struct("Policy", 2)?;
         let rules_slice: NestedRulesSlice<'_, P, O> =
             NestedRulesSlice { nodes: self.nodes(), rules: self.rules() };
@@ -73,22 +57,81 @@ where
     }
 }
 
-/// Deserializes a human-readable policy document directly into a validated shared-arena [`OwnedPolicy`].
-impl<'de, P, O> Deserialize<'de> for OwnedPolicy<P, O>
-where
-    P: Deserialize<'de>,
-    O: Deserialize<'de>,
-{
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_struct(
-            "Policy",
-            NESTED_POLICY_FIELDS,
-            NestedPolicyVisitor::<P, O>(PhantomData),
-        )
+fn count_policy_expanded_nodes<P, O>(
+    nodes: &[GateNode<P>],
+    rules: &[PolicyRule<O>],
+    max_expanded: u32,
+) -> Result<u32, GateError> {
+    let mut total_expanded: u32 = 0;
+    for rule in rules {
+        total_expanded = count_expanded_nodes(nodes, rule.gate_root, total_expanded, max_expanded)?;
     }
+    Ok(total_expanded)
+}
+
+fn count_expanded_nodes<P>(
+    nodes: &[GateNode<P>],
+    root: NodeIndex,
+    initial_count: u32,
+    max_expanded: u32,
+) -> Result<u32, GateError> {
+    let mut stack: [NodeIndex; HARD_STACK_CAP] = [NodeIndex::new(0); HARD_STACK_CAP];
+    let mut stack_len: usize = 0;
+    push_count_frame(&mut stack, &mut stack_len, root)?;
+    let mut expanded_count: u32 = initial_count;
+    while let Some(next_len) = stack_len.checked_sub(1) {
+        stack_len = next_len;
+        let current: NodeIndex = *stack.get(stack_len).ok_or(GateError::InternalInvariant)?;
+        expanded_count = expanded_count
+            .checked_add(1)
+            .ok_or(GateError::CountOverflow)?;
+        if expanded_count > max_expanded {
+            return Err(GateError::ExpansionLimitExceeded { count: expanded_count, max_expanded });
+        }
+        let Ok(raw_index): Result<usize, TryFromIntError> = usize::try_from(current.get()) else {
+            return Err(invalid_root_error(current, nodes.len()));
+        };
+        let Some(node): Option<&GateNode<P>> = nodes.get(raw_index) else {
+            return Err(invalid_root_error(current, nodes.len()));
+        };
+        push_node_children(&mut stack, &mut stack_len, node)?;
+    }
+    Ok(expanded_count)
+}
+
+fn push_node_children<P>(
+    stack: &mut [NodeIndex; HARD_STACK_CAP],
+    stack_len: &mut usize,
+    node: &GateNode<P>,
+) -> Result<(), GateError> {
+    match *node {
+        GateNode::True | GateNode::False | GateNode::Leaf(_) => Ok(()),
+        GateNode::Not(child) => push_count_frame(stack, stack_len, child),
+        GateNode::And(left, right)
+        | GateNode::Or(left, right)
+        | GateNode::Xor(left, right)
+        | GateNode::Nand(left, right)
+        | GateNode::Nor(left, right)
+        | GateNode::Implies(left, right)
+        | GateNode::Xnor(left, right) => {
+            push_count_frame(stack, stack_len, right)?;
+            push_count_frame(stack, stack_len, left)
+        }
+    }
+}
+
+fn push_count_frame(
+    stack: &mut [NodeIndex; HARD_STACK_CAP],
+    stack_len: &mut usize,
+    index: NodeIndex,
+) -> Result<(), GateError> {
+    let Some(slot): Option<&mut NodeIndex> = stack.get_mut(*stack_len) else {
+        let required_depth: u16 = u16::try_from(stack_len.saturating_add(1)).unwrap_or(u16::MAX);
+        return Err(stack_capacity_error(required_depth));
+    };
+    *slot = index;
+    *stack_len = stack_len.checked_add(1).ok_or(GateError::CountOverflow)?;
+    Ok(())
 }
 
 fn stack_capacity_error(required_depth: u16) -> GateError {
@@ -228,714 +271,778 @@ where
     }
 }
 
-const NESTED_OP_KEYS: &[&str] = &[
-    "true", "false", "leaf", "not", "and", "or", "xor", "nand", "nor", "implies", "xnor", "all",
-    "any",
-];
+#[cfg(feature = "alloc")]
+mod nested_de {
+    use alloc::vec::Vec;
+    use core::fmt;
+    use core::marker::PhantomData;
 
-const NESTED_RULE_FIELDS: &[&str] = &["gate", "outcome"];
+    use serde::de::{DeserializeSeed, Error as DeError, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use serde::{Deserialize, Deserializer};
 
-const NESTED_POLICY_FIELDS: &[&str] = &["rules", "fallback"];
+    use crate::arena::OwnedGate;
+    use crate::builder::GateBuilder;
+    use crate::models::{GateError, GateNode, NodeIndex, ValidationLimits};
+    use crate::policy::{OwnedPolicy, PolicyRule};
 
-#[derive(Clone, Copy)]
-enum NestedOpKey {
-    True,
-    False,
-    Leaf,
-    Not,
-    And,
-    Or,
-    Xor,
-    Nand,
-    Nor,
-    Implies,
-    Xnor,
-    All,
-    Any,
-}
-
-impl<'de> Deserialize<'de> for NestedOpKey {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    /// Deserializes a human-readable nested expression (including `all`/`any` sugar) directly into a validated [`OwnedGate`].
+    impl<'de, P> Deserialize<'de> for OwnedGate<P>
     where
-        D: Deserializer<'de>,
+        P: Deserialize<'de>,
     {
-        deserializer.deserialize_identifier(NestedOpKeyVisitor)
-    }
-}
-
-struct NestedOpKeyVisitor;
-
-impl Visitor<'_> for NestedOpKeyVisitor {
-    type Value = NestedOpKey;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a gate expression operator key")
-    }
-
-    fn visit_str<ErrType>(self, value: &str) -> Result<Self::Value, ErrType>
-    where
-        ErrType: DeError,
-    {
-        match value {
-            "true" => Ok(NestedOpKey::True),
-            "false" => Ok(NestedOpKey::False),
-            "leaf" => Ok(NestedOpKey::Leaf),
-            "not" => Ok(NestedOpKey::Not),
-            "and" => Ok(NestedOpKey::And),
-            "or" => Ok(NestedOpKey::Or),
-            "xor" => Ok(NestedOpKey::Xor),
-            "nand" => Ok(NestedOpKey::Nand),
-            "nor" => Ok(NestedOpKey::Nor),
-            "implies" => Ok(NestedOpKey::Implies),
-            "xnor" => Ok(NestedOpKey::Xnor),
-            "all" => Ok(NestedOpKey::All),
-            "any" => Ok(NestedOpKey::Any),
-            other => Err(ErrType::unknown_field(other, NESTED_OP_KEYS)),
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            let limits: ValidationLimits = ValidationLimits::DEFAULT;
+            let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
+            let root: NodeIndex = NestedExprSeed { builder: &mut builder, limits, depth: 1 }
+                .deserialize(deserializer)?;
+            builder.build(root).map_err(DeError::custom)
         }
     }
-}
 
-struct NestedExprSeed<'builder, P> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    depth: u16,
-}
-
-impl<'de, P> DeserializeSeed<'de> for NestedExprSeed<'_, P>
-where
-    P: Deserialize<'de>,
-{
-    type Value = NodeIndex;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    /// Deserializes a human-readable policy document directly into a validated shared-arena [`OwnedPolicy`].
+    impl<'de, P, O> Deserialize<'de> for OwnedPolicy<P, O>
     where
-        D: Deserializer<'de>,
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
     {
-        if self.depth > self.limits.max_depth {
-            return Err(DeError::custom(GateError::DepthLimitExceeded {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_struct(
+                "Policy",
+                NESTED_POLICY_FIELDS,
+                NestedPolicyVisitor::<P, O>(PhantomData),
+            )
+        }
+    }
+
+    const NESTED_OP_KEYS: &[&str] = &[
+        "true", "false", "leaf", "not", "and", "or", "xor", "nand", "nor", "implies", "xnor",
+        "all", "any",
+    ];
+
+    const NESTED_RULE_FIELDS: &[&str] = &["gate", "outcome"];
+
+    const NESTED_POLICY_FIELDS: &[&str] = &["rules", "fallback"];
+
+    #[derive(Clone, Copy)]
+    enum NestedOpKey {
+        True,
+        False,
+        Leaf,
+        Not,
+        And,
+        Or,
+        Xor,
+        Nand,
+        Nor,
+        Implies,
+        Xnor,
+        All,
+        Any,
+    }
+
+    impl<'de> Deserialize<'de> for NestedOpKey {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_identifier(NestedOpKeyVisitor)
+        }
+    }
+
+    struct NestedOpKeyVisitor;
+
+    impl Visitor<'_> for NestedOpKeyVisitor {
+        type Value = NestedOpKey;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a gate expression operator key")
+        }
+
+        fn visit_str<ErrType>(self, value: &str) -> Result<Self::Value, ErrType>
+        where
+            ErrType: DeError,
+        {
+            match value {
+                "true" => Ok(NestedOpKey::True),
+                "false" => Ok(NestedOpKey::False),
+                "leaf" => Ok(NestedOpKey::Leaf),
+                "not" => Ok(NestedOpKey::Not),
+                "and" => Ok(NestedOpKey::And),
+                "or" => Ok(NestedOpKey::Or),
+                "xor" => Ok(NestedOpKey::Xor),
+                "nand" => Ok(NestedOpKey::Nand),
+                "nor" => Ok(NestedOpKey::Nor),
+                "implies" => Ok(NestedOpKey::Implies),
+                "xnor" => Ok(NestedOpKey::Xnor),
+                "all" => Ok(NestedOpKey::All),
+                "any" => Ok(NestedOpKey::Any),
+                other => Err(ErrType::unknown_field(other, NESTED_OP_KEYS)),
+            }
+        }
+    }
+
+    struct NestedExprSeed<'builder, P> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        depth: u16,
+    }
+
+    impl<'de, P> DeserializeSeed<'de> for NestedExprSeed<'_, P>
+    where
+        P: Deserialize<'de>,
+    {
+        type Value = NodeIndex;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            if self.depth > self.limits.max_depth {
+                return Err(DeError::custom(GateError::DepthLimitExceeded {
+                    depth: self.depth,
+                    max_depth: self.limits.max_depth,
+                }));
+            }
+            deserializer.deserialize_map(NestedExprVisitor {
+                builder: self.builder,
+                limits: self.limits,
                 depth: self.depth,
-                max_depth: self.limits.max_depth,
-            }));
+            })
         }
-        deserializer.deserialize_map(NestedExprVisitor {
-            builder: self.builder,
-            limits: self.limits,
-            depth: self.depth,
-        })
-    }
-}
-
-struct NestedExprVisitor<'builder, P> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    depth: u16,
-}
-
-impl<'de, P> Visitor<'de> for NestedExprVisitor<'_, P>
-where
-    P: Deserialize<'de>,
-{
-    type Value = NodeIndex;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a single-entry nested gate expression map")
     }
 
-    fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
+    struct NestedExprVisitor<'builder, P> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        depth: u16,
+    }
+
+    impl<'de, P> Visitor<'de> for NestedExprVisitor<'_, P>
     where
+        P: Deserialize<'de>,
+    {
+        type Value = NodeIndex;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a single-entry nested gate expression map")
+        }
+
+        fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
+        where
+            Map: MapAccess<'de>,
+        {
+            let Some(key): Option<NestedOpKey> = map.next_key()? else {
+                return Err(DeError::custom("gate expression map cannot be empty"));
+            };
+            let node: NodeIndex =
+                decode_nested_expr(self.builder, self.limits, self.depth, key, &mut map)?;
+            let trailing: Option<IgnoredAny> = map.next_key()?;
+            if trailing.is_some() {
+                return Err(DeError::custom(
+                    "gate expression map must contain exactly one operator key",
+                ));
+            }
+            Ok(node)
+        }
+    }
+
+    fn decode_nested_expr<'de, P, Map>(
+        builder: &mut GateBuilder<P>,
+        limits: ValidationLimits,
+        depth: u16,
+        key: NestedOpKey,
+        map: &mut Map,
+    ) -> Result<NodeIndex, Map::Error>
+    where
+        P: Deserialize<'de>,
         Map: MapAccess<'de>,
     {
-        let Some(key): Option<NestedOpKey> = map.next_key()? else {
-            return Err(DeError::custom("gate expression map cannot be empty"));
-        };
-        let node: NodeIndex =
-            decode_nested_expr(self.builder, self.limits, self.depth, key, &mut map)?;
-        let trailing: Option<IgnoredAny> = map.next_key()?;
-        if trailing.is_some() {
-            return Err(DeError::custom(
-                "gate expression map must contain exactly one operator key",
-            ));
-        }
-        Ok(node)
-    }
-}
-
-fn decode_nested_expr<'de, P, Map>(
-    builder: &mut GateBuilder<P>,
-    limits: ValidationLimits,
-    depth: u16,
-    key: NestedOpKey,
-    map: &mut Map,
-) -> Result<NodeIndex, Map::Error>
-where
-    P: Deserialize<'de>,
-    Map: MapAccess<'de>,
-{
-    match key {
-        NestedOpKey::True => {
-            let (): () = map.next_value()?;
-            builder.constant_true().map_err(DeError::custom)
-        }
-        NestedOpKey::False => {
-            let (): () = map.next_value()?;
-            builder.constant_false().map_err(DeError::custom)
-        }
-        NestedOpKey::Leaf => {
-            let leaf: P = map.next_value()?;
-            builder.leaf(leaf).map_err(DeError::custom)
-        }
-        NestedOpKey::Not => {
-            let next_depth: u16 =
-                increment_depth(depth, limits.max_depth).map_err(DeError::custom)?;
-            let child: NodeIndex = map.next_value_seed(NestedExprSeed {
-                builder: &mut *builder,
-                limits,
-                depth: next_depth,
-            })?;
-            builder.not(child).map_err(DeError::custom)
-        }
-        NestedOpKey::And
-        | NestedOpKey::Or
-        | NestedOpKey::Xor
-        | NestedOpKey::Nand
-        | NestedOpKey::Nor
-        | NestedOpKey::Implies
-        | NestedOpKey::Xnor => {
-            let next_depth: u16 =
-                increment_depth(depth, limits.max_depth).map_err(DeError::custom)?;
-            let (left, right): (NodeIndex, NodeIndex) =
-                map.next_value_seed(BinaryOperandsSeed {
+        match key {
+            NestedOpKey::True => {
+                let (): () = map.next_value()?;
+                builder.constant_true().map_err(DeError::custom)
+            }
+            NestedOpKey::False => {
+                let (): () = map.next_value()?;
+                builder.constant_false().map_err(DeError::custom)
+            }
+            NestedOpKey::Leaf => {
+                let leaf: P = map.next_value()?;
+                builder.leaf(leaf).map_err(DeError::custom)
+            }
+            NestedOpKey::Not => {
+                let next_depth: u16 =
+                    increment_depth(depth, limits.max_depth).map_err(DeError::custom)?;
+                let child: NodeIndex = map.next_value_seed(NestedExprSeed {
                     builder: &mut *builder,
                     limits,
                     depth: next_depth,
                 })?;
-            push_binary_node(builder, key, left, right).map_err(DeError::custom)
-        }
-        NestedOpKey::All | NestedOpKey::Any => {
-            let Some(child_depth): Option<u16> = depth.checked_add(1) else {
-                return Err(DeError::custom(GateError::CountOverflow));
-            };
-            let operands: Vec<NodeIndex> = map.next_value_seed(ListOperandsSeed {
-                builder: &mut *builder,
-                limits,
-                child_depth,
-            })?;
-            push_list_node(builder, key, &operands).map_err(DeError::custom)
-        }
-    }
-}
-
-fn increment_depth(current: u16, max_depth: u16) -> Result<u16, GateError> {
-    let Some(next_depth): Option<u16> = current.checked_add(1) else {
-        return Err(GateError::CountOverflow);
-    };
-    if next_depth > max_depth {
-        return Err(GateError::DepthLimitExceeded { depth: next_depth, max_depth });
-    }
-    Ok(next_depth)
-}
-
-fn push_binary_node<P>(
-    builder: &mut GateBuilder<P>,
-    key: NestedOpKey,
-    left: NodeIndex,
-    right: NodeIndex,
-) -> Result<NodeIndex, GateError> {
-    match key {
-        NestedOpKey::And => builder.and(left, right),
-        NestedOpKey::Or => builder.or(left, right),
-        NestedOpKey::Xor => builder.xor(left, right),
-        NestedOpKey::Nand => builder.nand(left, right),
-        NestedOpKey::Nor => builder.nor(left, right),
-        NestedOpKey::Implies => builder.implies(left, right),
-        NestedOpKey::Xnor => builder.xnor(left, right),
-        NestedOpKey::True
-        | NestedOpKey::False
-        | NestedOpKey::Leaf
-        | NestedOpKey::Not
-        | NestedOpKey::All
-        | NestedOpKey::Any => Err(GateError::EmptyArena),
-    }
-}
-
-fn push_list_node<P>(
-    builder: &mut GateBuilder<P>,
-    key: NestedOpKey,
-    operands: &[NodeIndex],
-) -> Result<NodeIndex, GateError> {
-    match key {
-        NestedOpKey::All => builder.all(operands),
-        NestedOpKey::Any => builder.any(operands),
-        NestedOpKey::True
-        | NestedOpKey::False
-        | NestedOpKey::Leaf
-        | NestedOpKey::Not
-        | NestedOpKey::And
-        | NestedOpKey::Or
-        | NestedOpKey::Xor
-        | NestedOpKey::Nand
-        | NestedOpKey::Nor
-        | NestedOpKey::Implies
-        | NestedOpKey::Xnor => Err(GateError::EmptyArena),
-    }
-}
-
-struct BinaryOperandsSeed<'builder, P> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    depth: u16,
-}
-
-impl<'de, P> DeserializeSeed<'de> for BinaryOperandsSeed<'_, P>
-where
-    P: Deserialize<'de>,
-{
-    type Value = (NodeIndex, NodeIndex);
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(BinaryOperandsVisitor {
-            builder: self.builder,
-            limits: self.limits,
-            depth: self.depth,
-        })
-    }
-}
-
-struct BinaryOperandsVisitor<'builder, P> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    depth: u16,
-}
-
-impl<'de, P> Visitor<'de> for BinaryOperandsVisitor<'_, P>
-where
-    P: Deserialize<'de>,
-{
-    type Value = (NodeIndex, NodeIndex);
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a 2-element operand sequence")
-    }
-
-    fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
-    where
-        Seq: SeqAccess<'de>,
-    {
-        let builder: &mut GateBuilder<P> = self.builder;
-        let Some(left): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
-            builder: &mut *builder,
-            limits: self.limits,
-            depth: self.depth,
-        })?
-        else {
-            return Err(DeError::invalid_length(0, &"a 2-element operand sequence"));
-        };
-        let Some(right): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
-            builder: &mut *builder,
-            limits: self.limits,
-            depth: self.depth,
-        })?
-        else {
-            return Err(DeError::invalid_length(1, &"a 2-element operand sequence"));
-        };
-        let extra: Option<IgnoredAny> = seq.next_element()?;
-        if extra.is_some() {
-            return Err(DeError::invalid_length(3, &"a 2-element operand sequence"));
-        }
-        Ok((left, right))
-    }
-}
-
-struct ListOperandsSeed<'builder, P> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    child_depth: u16,
-}
-
-impl<'de, P> DeserializeSeed<'de> for ListOperandsSeed<'_, P>
-where
-    P: Deserialize<'de>,
-{
-    type Value = Vec<NodeIndex>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_seq(ListOperandsVisitor {
-            builder: self.builder,
-            limits: self.limits,
-            child_depth: self.child_depth,
-        })
-    }
-}
-
-struct ListOperandsVisitor<'builder, P> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    child_depth: u16,
-}
-
-impl<'de, P> Visitor<'de> for ListOperandsVisitor<'_, P>
-where
-    P: Deserialize<'de>,
-{
-    type Value = Vec<NodeIndex>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a sequence of nested gate expressions")
-    }
-
-    fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
-    where
-        Seq: SeqAccess<'de>,
-    {
-        let builder: &mut GateBuilder<P> = self.builder;
-        let max_nodes_usize: usize = usize::try_from(self.limits.max_nodes).unwrap_or(usize::MAX);
-        let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_nodes_usize);
-        let mut operands: Vec<NodeIndex> = Vec::with_capacity(initial_cap);
-        while let Some(node) = seq.next_element_seed(NestedExprSeed {
-            builder: &mut *builder,
-            limits: self.limits,
-            depth: self.child_depth,
-        })? {
-            if operands.len() >= max_nodes_usize {
-                let count: u32 = u32::try_from(operands.len())
-                    .ok()
-                    .and_then(|len_u32: u32| len_u32.checked_add(1))
-                    .unwrap_or(u32::MAX);
-                return Err(DeError::custom(GateError::NodeLimitExceeded {
-                    count,
-                    max_nodes: self.limits.max_nodes,
-                }));
+                builder.not(child).map_err(DeError::custom)
             }
-            operands.push(node);
-        }
-        Ok(operands)
-    }
-}
-
-enum NestedRuleField {
-    Gate,
-    Outcome,
-}
-
-impl<'de> Deserialize<'de> for NestedRuleField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_identifier(NestedRuleFieldVisitor)
-    }
-}
-
-struct NestedRuleFieldVisitor;
-
-impl Visitor<'_> for NestedRuleFieldVisitor {
-    type Value = NestedRuleField;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("`gate` or `outcome`")
-    }
-
-    fn visit_str<ErrType>(self, value: &str) -> Result<Self::Value, ErrType>
-    where
-        ErrType: DeError,
-    {
-        match value {
-            "gate" => Ok(NestedRuleField::Gate),
-            "outcome" => Ok(NestedRuleField::Outcome),
-            other => Err(ErrType::unknown_field(other, NESTED_RULE_FIELDS)),
+            NestedOpKey::And
+            | NestedOpKey::Or
+            | NestedOpKey::Xor
+            | NestedOpKey::Nand
+            | NestedOpKey::Nor
+            | NestedOpKey::Implies
+            | NestedOpKey::Xnor => {
+                let next_depth: u16 =
+                    increment_depth(depth, limits.max_depth).map_err(DeError::custom)?;
+                let (left, right): (NodeIndex, NodeIndex) =
+                    map.next_value_seed(BinaryOperandsSeed {
+                        builder: &mut *builder,
+                        limits,
+                        depth: next_depth,
+                    })?;
+                push_binary_node(builder, key, left, right).map_err(DeError::custom)
+            }
+            NestedOpKey::All | NestedOpKey::Any => {
+                let child_depth: u16 =
+                    increment_depth(depth, limits.max_depth).map_err(DeError::custom)?;
+                let operands: Vec<NodeIndex> = map.next_value_seed(ListOperandsSeed {
+                    builder: &mut *builder,
+                    limits,
+                    child_depth,
+                })?;
+                push_list_node(builder, key, &operands).map_err(DeError::custom)
+            }
         }
     }
-}
 
-struct NestedRuleSeed<'builder, P, O> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    _outcome_marker: PhantomData<fn() -> O>,
-}
+    fn increment_depth(current: u16, max_depth: u16) -> Result<u16, GateError> {
+        let Some(next_depth): Option<u16> = current.checked_add(1) else {
+            return Err(GateError::CountOverflow);
+        };
+        if next_depth > max_depth {
+            return Err(GateError::DepthLimitExceeded { depth: next_depth, max_depth });
+        }
+        Ok(next_depth)
+    }
 
-impl<'de, P, O> DeserializeSeed<'de> for NestedRuleSeed<'_, P, O>
-where
-    P: Deserialize<'de>,
-    O: Deserialize<'de>,
-{
-    type Value = PolicyRule<O>;
+    fn push_binary_node<P>(
+        builder: &mut GateBuilder<P>,
+        key: NestedOpKey,
+        left: NodeIndex,
+        right: NodeIndex,
+    ) -> Result<NodeIndex, GateError> {
+        match key {
+            NestedOpKey::And => builder.and(left, right),
+            NestedOpKey::Or => builder.or(left, right),
+            NestedOpKey::Xor => builder.xor(left, right),
+            NestedOpKey::Nand => builder.nand(left, right),
+            NestedOpKey::Nor => builder.nor(left, right),
+            NestedOpKey::Implies => builder.implies(left, right),
+            NestedOpKey::Xnor => builder.xnor(left, right),
+            NestedOpKey::True
+            | NestedOpKey::False
+            | NestedOpKey::Leaf
+            | NestedOpKey::Not
+            | NestedOpKey::All
+            | NestedOpKey::Any => Err(GateError::InternalInvariant),
+        }
+    }
 
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    fn push_list_node<P>(
+        builder: &mut GateBuilder<P>,
+        key: NestedOpKey,
+        operands: &[NodeIndex],
+    ) -> Result<NodeIndex, GateError> {
+        match key {
+            NestedOpKey::All => builder.all(operands),
+            NestedOpKey::Any => builder.any(operands),
+            NestedOpKey::True
+            | NestedOpKey::False
+            | NestedOpKey::Leaf
+            | NestedOpKey::Not
+            | NestedOpKey::And
+            | NestedOpKey::Or
+            | NestedOpKey::Xor
+            | NestedOpKey::Nand
+            | NestedOpKey::Nor
+            | NestedOpKey::Implies
+            | NestedOpKey::Xnor => Err(GateError::InternalInvariant),
+        }
+    }
+
+    struct BinaryOperandsSeed<'builder, P> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        depth: u16,
+    }
+
+    impl<'de, P> DeserializeSeed<'de> for BinaryOperandsSeed<'_, P>
     where
-        D: Deserializer<'de>,
+        P: Deserialize<'de>,
     {
-        deserializer.deserialize_struct(
-            "PolicyRule",
-            NESTED_RULE_FIELDS,
-            NestedRuleVisitor {
+        type Value = (NodeIndex, NodeIndex);
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(BinaryOperandsVisitor {
+                builder: self.builder,
+                limits: self.limits,
+                depth: self.depth,
+            })
+        }
+    }
+
+    struct BinaryOperandsVisitor<'builder, P> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        depth: u16,
+    }
+
+    impl<'de, P> Visitor<'de> for BinaryOperandsVisitor<'_, P>
+    where
+        P: Deserialize<'de>,
+    {
+        type Value = (NodeIndex, NodeIndex);
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a 2-element operand sequence")
+        }
+
+        fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
+        where
+            Seq: SeqAccess<'de>,
+        {
+            let builder: &mut GateBuilder<P> = self.builder;
+            let Some(left): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
+                builder: &mut *builder,
+                limits: self.limits,
+                depth: self.depth,
+            })?
+            else {
+                return Err(DeError::invalid_length(0, &"a 2-element operand sequence"));
+            };
+            let Some(right): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
+                builder: &mut *builder,
+                limits: self.limits,
+                depth: self.depth,
+            })?
+            else {
+                return Err(DeError::invalid_length(1, &"a 2-element operand sequence"));
+            };
+            let extra: Option<IgnoredAny> = seq.next_element()?;
+            if extra.is_some() {
+                return Err(DeError::invalid_length(3, &"a 2-element operand sequence"));
+            }
+            Ok((left, right))
+        }
+    }
+
+    struct ListOperandsSeed<'builder, P> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        child_depth: u16,
+    }
+
+    impl<'de, P> DeserializeSeed<'de> for ListOperandsSeed<'_, P>
+    where
+        P: Deserialize<'de>,
+    {
+        type Value = Vec<NodeIndex>;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(ListOperandsVisitor {
+                builder: self.builder,
+                limits: self.limits,
+                child_depth: self.child_depth,
+            })
+        }
+    }
+
+    struct ListOperandsVisitor<'builder, P> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        child_depth: u16,
+    }
+
+    impl<'de, P> Visitor<'de> for ListOperandsVisitor<'_, P>
+    where
+        P: Deserialize<'de>,
+    {
+        type Value = Vec<NodeIndex>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence of nested gate expressions")
+        }
+
+        fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
+        where
+            Seq: SeqAccess<'de>,
+        {
+            let builder: &mut GateBuilder<P> = self.builder;
+            let max_nodes_usize: usize =
+                usize::try_from(self.limits.max_nodes).unwrap_or(usize::MAX);
+            let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_nodes_usize);
+            let mut operands: Vec<NodeIndex> = Vec::with_capacity(initial_cap);
+            while let Some(node) = seq.next_element_seed(NestedExprSeed {
+                builder: &mut *builder,
+                limits: self.limits,
+                depth: self.child_depth,
+            })? {
+                if operands.len() >= max_nodes_usize {
+                    let count: u32 = u32::try_from(operands.len())
+                        .ok()
+                        .and_then(|len_u32: u32| len_u32.checked_add(1))
+                        .unwrap_or(u32::MAX);
+                    return Err(DeError::custom(GateError::NodeLimitExceeded {
+                        count,
+                        max_nodes: self.limits.max_nodes,
+                    }));
+                }
+                operands.push(node);
+            }
+            Ok(operands)
+        }
+    }
+
+    enum NestedRuleField {
+        Gate,
+        Outcome,
+    }
+
+    impl<'de> Deserialize<'de> for NestedRuleField {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_identifier(NestedRuleFieldVisitor)
+        }
+    }
+
+    struct NestedRuleFieldVisitor;
+
+    impl Visitor<'_> for NestedRuleFieldVisitor {
+        type Value = NestedRuleField;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("`gate` or `outcome`")
+        }
+
+        fn visit_str<ErrType>(self, value: &str) -> Result<Self::Value, ErrType>
+        where
+            ErrType: DeError,
+        {
+            match value {
+                "gate" => Ok(NestedRuleField::Gate),
+                "outcome" => Ok(NestedRuleField::Outcome),
+                other => Err(ErrType::unknown_field(other, NESTED_RULE_FIELDS)),
+            }
+        }
+    }
+
+    struct NestedRuleSeed<'builder, P, O> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        _outcome_marker: PhantomData<fn() -> O>,
+    }
+
+    impl<'de, P, O> DeserializeSeed<'de> for NestedRuleSeed<'_, P, O>
+    where
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
+    {
+        type Value = PolicyRule<O>;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_struct(
+                "PolicyRule",
+                NESTED_RULE_FIELDS,
+                NestedRuleVisitor {
+                    builder: self.builder,
+                    limits: self.limits,
+                    _outcome_marker: PhantomData,
+                },
+            )
+        }
+    }
+
+    struct NestedRuleVisitor<'builder, P, O> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        _outcome_marker: PhantomData<fn() -> O>,
+    }
+
+    impl<'de, P, O> Visitor<'de> for NestedRuleVisitor<'_, P, O>
+    where
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
+    {
+        type Value = PolicyRule<O>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("policy rule with `gate` and `outcome`")
+        }
+
+        fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
+        where
+            Seq: SeqAccess<'de>,
+        {
+            let Some(gate_root): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
+                builder: self.builder,
+                limits: self.limits,
+                depth: 1,
+            })?
+            else {
+                return Err(DeError::invalid_length(
+                    0,
+                    &"policy rule with `gate` and `outcome`",
+                ));
+            };
+            let Some(outcome): Option<O> = seq.next_element()? else {
+                return Err(DeError::invalid_length(
+                    1,
+                    &"policy rule with `gate` and `outcome`",
+                ));
+            };
+            Ok(PolicyRule::new(gate_root, outcome))
+        }
+
+        fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
+        where
+            Map: MapAccess<'de>,
+        {
+            let builder: &mut GateBuilder<P> = self.builder;
+            let mut gate_root: Option<NodeIndex> = None;
+            let mut outcome: Option<O> = None;
+            while let Some(field) = map.next_key::<NestedRuleField>()? {
+                match field {
+                    NestedRuleField::Gate => {
+                        if gate_root.is_some() {
+                            return Err(DeError::duplicate_field("gate"));
+                        }
+                        let root: NodeIndex = map.next_value_seed(NestedExprSeed {
+                            builder: &mut *builder,
+                            limits: self.limits,
+                            depth: 1,
+                        })?;
+                        gate_root = Some(root);
+                    }
+                    NestedRuleField::Outcome => {
+                        if outcome.is_some() {
+                            return Err(DeError::duplicate_field("outcome"));
+                        }
+                        outcome = Some(map.next_value()?);
+                    }
+                }
+            }
+            let Some(final_root): Option<NodeIndex> = gate_root else {
+                return Err(DeError::missing_field("gate"));
+            };
+            let Some(final_outcome): Option<O> = outcome else {
+                return Err(DeError::missing_field("outcome"));
+            };
+            Ok(PolicyRule::new(final_root, final_outcome))
+        }
+    }
+
+    struct NestedRulesSeed<'builder, P, O> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        _outcome_marker: PhantomData<fn() -> O>,
+    }
+
+    impl<'de, P, O> DeserializeSeed<'de> for NestedRulesSeed<'_, P, O>
+    where
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
+    {
+        type Value = Vec<PolicyRule<O>>;
+
+        fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_seq(NestedRulesVisitor {
                 builder: self.builder,
                 limits: self.limits,
                 _outcome_marker: PhantomData,
-            },
-        )
-    }
-}
-
-struct NestedRuleVisitor<'builder, P, O> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    _outcome_marker: PhantomData<fn() -> O>,
-}
-
-impl<'de, P, O> Visitor<'de> for NestedRuleVisitor<'_, P, O>
-where
-    P: Deserialize<'de>,
-    O: Deserialize<'de>,
-{
-    type Value = PolicyRule<O>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("policy rule with `gate` and `outcome`")
+            })
+        }
     }
 
-    fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
+    struct NestedRulesVisitor<'builder, P, O> {
+        builder: &'builder mut GateBuilder<P>,
+        limits: ValidationLimits,
+        _outcome_marker: PhantomData<fn() -> O>,
+    }
+
+    impl<'de, P, O> Visitor<'de> for NestedRulesVisitor<'_, P, O>
     where
-        Seq: SeqAccess<'de>,
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
     {
-        let Some(gate_root): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
-            builder: self.builder,
-            limits: self.limits,
-            depth: 1,
-        })?
-        else {
-            return Err(DeError::invalid_length(
-                0,
-                &"policy rule with `gate` and `outcome`",
-            ));
-        };
-        let Some(outcome): Option<O> = seq.next_element()? else {
-            return Err(DeError::invalid_length(
-                1,
-                &"policy rule with `gate` and `outcome`",
-            ));
-        };
-        Ok(PolicyRule::new(gate_root, outcome))
+        type Value = Vec<PolicyRule<O>>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a sequence of nested policy rules")
+        }
+
+        fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
+        where
+            Seq: SeqAccess<'de>,
+        {
+            let builder: &mut GateBuilder<P> = self.builder;
+            let max_rules_usize: usize =
+                usize::try_from(self.limits.rule_limit).unwrap_or(usize::MAX);
+            let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_rules_usize);
+            let mut rules: Vec<PolicyRule<O>> = Vec::with_capacity(initial_cap);
+            while let Some(rule) = seq.next_element_seed(NestedRuleSeed {
+                builder: &mut *builder,
+                limits: self.limits,
+                _outcome_marker: PhantomData,
+            })? {
+                if rules.len() >= max_rules_usize {
+                    let count: u32 = u32::try_from(rules.len())
+                        .ok()
+                        .and_then(|len_u32: u32| len_u32.checked_add(1))
+                        .unwrap_or(u32::MAX);
+                    return Err(DeError::custom(GateError::RuleLimitExceeded {
+                        count,
+                        max_rules: self.limits.rule_limit,
+                    }));
+                }
+                rules.push(rule);
+            }
+            Ok(rules)
+        }
     }
 
-    fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
-    where
-        Map: MapAccess<'de>,
-    {
-        let builder: &mut GateBuilder<P> = self.builder;
-        let mut gate_root: Option<NodeIndex> = None;
-        let mut outcome: Option<O> = None;
-        while let Some(field) = map.next_key::<NestedRuleField>()? {
-            match field {
-                NestedRuleField::Gate => {
-                    if gate_root.is_some() {
-                        return Err(DeError::duplicate_field("gate"));
-                    }
-                    let root: NodeIndex = map.next_value_seed(NestedExprSeed {
-                        builder: &mut *builder,
-                        limits: self.limits,
-                        depth: 1,
-                    })?;
-                    gate_root = Some(root);
-                }
-                NestedRuleField::Outcome => {
-                    if outcome.is_some() {
-                        return Err(DeError::duplicate_field("outcome"));
-                    }
-                    outcome = Some(map.next_value()?);
-                }
+    enum NestedPolicyField {
+        Rules,
+        Fallback,
+    }
+
+    impl<'de> Deserialize<'de> for NestedPolicyField {
+        fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+        where
+            D: Deserializer<'de>,
+        {
+            deserializer.deserialize_identifier(NestedPolicyFieldVisitor)
+        }
+    }
+
+    struct NestedPolicyFieldVisitor;
+
+    impl Visitor<'_> for NestedPolicyFieldVisitor {
+        type Value = NestedPolicyField;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("`rules` or `fallback`")
+        }
+
+        fn visit_str<ErrType>(self, value: &str) -> Result<Self::Value, ErrType>
+        where
+            ErrType: DeError,
+        {
+            match value {
+                "rules" => Ok(NestedPolicyField::Rules),
+                "fallback" => Ok(NestedPolicyField::Fallback),
+                other => Err(ErrType::unknown_field(other, NESTED_POLICY_FIELDS)),
             }
         }
-        let Some(final_root): Option<NodeIndex> = gate_root else {
-            return Err(DeError::missing_field("gate"));
-        };
-        let Some(final_outcome): Option<O> = outcome else {
-            return Err(DeError::missing_field("outcome"));
-        };
-        Ok(PolicyRule::new(final_root, final_outcome))
     }
-}
 
-struct NestedRulesSeed<'builder, P, O> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    _outcome_marker: PhantomData<fn() -> O>,
-}
+    struct NestedPolicyVisitor<P, O>(PhantomData<fn() -> (P, O)>);
 
-impl<'de, P, O> DeserializeSeed<'de> for NestedRulesSeed<'_, P, O>
-where
-    P: Deserialize<'de>,
-    O: Deserialize<'de>,
-{
-    type Value = Vec<PolicyRule<O>>;
-
-    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    impl<'de, P, O> Visitor<'de> for NestedPolicyVisitor<P, O>
     where
-        D: Deserializer<'de>,
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
     {
-        deserializer.deserialize_seq(NestedRulesVisitor {
-            builder: self.builder,
-            limits: self.limits,
-            _outcome_marker: PhantomData,
-        })
-    }
-}
+        type Value = OwnedPolicy<P, O>;
 
-struct NestedRulesVisitor<'builder, P, O> {
-    builder: &'builder mut GateBuilder<P>,
-    limits: ValidationLimits,
-    _outcome_marker: PhantomData<fn() -> O>,
-}
-
-impl<'de, P, O> Visitor<'de> for NestedRulesVisitor<'_, P, O>
-where
-    P: Deserialize<'de>,
-    O: Deserialize<'de>,
-{
-    type Value = Vec<PolicyRule<O>>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("a sequence of nested policy rules")
-    }
-
-    fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
-    where
-        Seq: SeqAccess<'de>,
-    {
-        let builder: &mut GateBuilder<P> = self.builder;
-        let mut rules: Vec<PolicyRule<O>> = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(rule) = seq.next_element_seed(NestedRuleSeed {
-            builder: &mut *builder,
-            limits: self.limits,
-            _outcome_marker: PhantomData,
-        })? {
-            rules.push(rule);
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("policy struct with `rules` and `fallback`")
         }
-        Ok(rules)
+
+        fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
+        where
+            Seq: SeqAccess<'de>,
+        {
+            let limits: ValidationLimits = ValidationLimits::DEFAULT;
+            let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
+            let Some(rules): Option<Vec<PolicyRule<O>>> =
+                seq.next_element_seed(NestedRulesSeed {
+                    builder: &mut builder,
+                    limits,
+                    _outcome_marker: PhantomData,
+                })?
+            else {
+                return Err(DeError::invalid_length(0, &self));
+            };
+            let Some(fallback): Option<O> = seq.next_element()? else {
+                return Err(DeError::invalid_length(1, &self));
+            };
+            let (nodes, final_limits): (Vec<GateNode<P>>, ValidationLimits) = builder.into_parts();
+            OwnedPolicy::from_parts(nodes, rules, fallback, final_limits).map_err(DeError::custom)
+        }
+
+        fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
+        where
+            Map: MapAccess<'de>,
+        {
+            let limits: ValidationLimits = ValidationLimits::DEFAULT;
+            let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
+            let mut rules: Option<Vec<PolicyRule<O>>> = None;
+            let mut fallback: Option<O> = None;
+            while let Some(field) = map.next_key::<NestedPolicyField>()? {
+                match field {
+                    NestedPolicyField::Rules => {
+                        if rules.is_some() {
+                            return Err(DeError::duplicate_field("rules"));
+                        }
+                        let parsed: Vec<PolicyRule<O>> = map.next_value_seed(NestedRulesSeed {
+                            builder: &mut builder,
+                            limits,
+                            _outcome_marker: PhantomData,
+                        })?;
+                        rules = Some(parsed);
+                    }
+                    NestedPolicyField::Fallback => {
+                        if fallback.is_some() {
+                            return Err(DeError::duplicate_field("fallback"));
+                        }
+                        fallback = Some(map.next_value()?);
+                    }
+                }
+            }
+            finalize_nested_policy(builder, rules, fallback)
+        }
     }
-}
 
-enum NestedPolicyField {
-    Rules,
-    Fallback,
-}
-
-impl<'de> Deserialize<'de> for NestedPolicyField {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        deserializer.deserialize_identifier(NestedPolicyFieldVisitor)
-    }
-}
-
-struct NestedPolicyFieldVisitor;
-
-impl Visitor<'_> for NestedPolicyFieldVisitor {
-    type Value = NestedPolicyField;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("`rules` or `fallback`")
-    }
-
-    fn visit_str<ErrType>(self, value: &str) -> Result<Self::Value, ErrType>
+    fn finalize_nested_policy<P, O, ErrType>(
+        builder: GateBuilder<P>,
+        rules: Option<Vec<PolicyRule<O>>>,
+        fallback: Option<O>,
+    ) -> Result<OwnedPolicy<P, O>, ErrType>
     where
         ErrType: DeError,
     {
-        match value {
-            "rules" => Ok(NestedPolicyField::Rules),
-            "fallback" => Ok(NestedPolicyField::Fallback),
-            other => Err(ErrType::unknown_field(other, NESTED_POLICY_FIELDS)),
-        }
-    }
-}
-
-struct NestedPolicyVisitor<P, O>(PhantomData<fn() -> (P, O)>);
-
-impl<'de, P, O> Visitor<'de> for NestedPolicyVisitor<P, O>
-where
-    P: Deserialize<'de>,
-    O: Deserialize<'de>,
-{
-    type Value = OwnedPolicy<P, O>;
-
-    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("policy struct with `rules` and `fallback`")
-    }
-
-    fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
-    where
-        Seq: SeqAccess<'de>,
-    {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
-        let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
-        let Some(rules): Option<Vec<PolicyRule<O>>> = seq.next_element_seed(NestedRulesSeed {
-            builder: &mut builder,
-            limits,
-            _outcome_marker: PhantomData,
-        })?
-        else {
-            return Err(DeError::invalid_length(0, &self));
+        let Some(final_rules): Option<Vec<PolicyRule<O>>> = rules else {
+            return Err(DeError::missing_field("rules"));
         };
-        let Some(fallback): Option<O> = seq.next_element()? else {
-            return Err(DeError::invalid_length(1, &self));
+        let Some(final_fallback): Option<O> = fallback else {
+            return Err(DeError::missing_field("fallback"));
         };
-        let (nodes, final_limits): (Vec<GateNode<P>>, ValidationLimits) = builder.into_parts();
-        OwnedPolicy::from_parts(nodes, rules, fallback, final_limits).map_err(DeError::custom)
+        let (nodes, limits): (Vec<GateNode<P>>, ValidationLimits) = builder.into_parts();
+        OwnedPolicy::from_parts(nodes, final_rules, final_fallback, limits).map_err(DeError::custom)
     }
-
-    fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
-    where
-        Map: MapAccess<'de>,
-    {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
-        let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
-        let mut rules: Option<Vec<PolicyRule<O>>> = None;
-        let mut fallback: Option<O> = None;
-        while let Some(field) = map.next_key::<NestedPolicyField>()? {
-            match field {
-                NestedPolicyField::Rules => {
-                    if rules.is_some() {
-                        return Err(DeError::duplicate_field("rules"));
-                    }
-                    let parsed: Vec<PolicyRule<O>> = map.next_value_seed(NestedRulesSeed {
-                        builder: &mut builder,
-                        limits,
-                        _outcome_marker: PhantomData,
-                    })?;
-                    rules = Some(parsed);
-                }
-                NestedPolicyField::Fallback => {
-                    if fallback.is_some() {
-                        return Err(DeError::duplicate_field("fallback"));
-                    }
-                    fallback = Some(map.next_value()?);
-                }
-            }
-        }
-        finalize_nested_policy(builder, rules, fallback)
-    }
-}
-
-fn finalize_nested_policy<P, O, ErrType>(
-    builder: GateBuilder<P>,
-    rules: Option<Vec<PolicyRule<O>>>,
-    fallback: Option<O>,
-) -> Result<OwnedPolicy<P, O>, ErrType>
-where
-    ErrType: DeError,
-{
-    let Some(final_rules): Option<Vec<PolicyRule<O>>> = rules else {
-        return Err(DeError::missing_field("rules"));
-    };
-    let Some(final_fallback): Option<O> = fallback else {
-        return Err(DeError::missing_field("fallback"));
-    };
-    let (nodes, limits): (Vec<GateNode<P>>, ValidationLimits) = builder.into_parts();
-    OwnedPolicy::from_parts(nodes, final_rules, final_fallback, limits).map_err(DeError::custom)
 }

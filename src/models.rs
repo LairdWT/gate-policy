@@ -9,6 +9,15 @@ pub const DEFAULT_MAX_DEPTH: u16 = 64;
 /// Default maximum validated node count for arenas and deserialization.
 pub const DEFAULT_MAX_NODES: u32 = 4096;
 
+/// Default maximum validated rule count for policies and deserialization.
+pub const DEFAULT_MAX_RULES: u32 = 1024;
+
+/// Default maximum expanded node count permitted during nested serialization.
+pub const DEFAULT_MAX_SERIALIZED_NODES: u32 = 8192;
+
+/// Default maximum emitted byte length permitted during Rust source code generation.
+pub const DEFAULT_MAX_CODEGEN_BYTES: usize = 262_144;
+
 /// Fixed call-stack frame capacity used by the zero-allocation fast evaluator.
 pub const HARD_STACK_CAP: usize = 64;
 
@@ -116,13 +125,19 @@ pub struct ValidationLimits {
     pub max_depth: u16,
     /// Maximum permitted number of nodes in one arena.
     pub max_nodes: u32,
+    /// Maximum permitted number of rules in one policy.
+    pub rule_limit: u32,
 }
 
 impl ValidationLimits {
-    /// Default bounds (`max_depth = 64`, `max_nodes = 4096`).
-    pub const DEFAULT: Self = Self { max_depth: DEFAULT_MAX_DEPTH, max_nodes: DEFAULT_MAX_NODES };
+    /// Default bounds (`max_depth = 64`, `max_nodes = 4096`, `rule_limit = 1024`).
+    pub const DEFAULT: Self = Self {
+        max_depth: DEFAULT_MAX_DEPTH,
+        max_nodes: DEFAULT_MAX_NODES,
+        rule_limit: DEFAULT_MAX_RULES,
+    };
 
-    /// Creates custom validation limits.
+    /// Creates custom validation limits using [`DEFAULT_MAX_RULES`] for policy rule bounds.
     ///
     /// # Parameters
     ///
@@ -131,11 +146,26 @@ impl ValidationLimits {
     ///
     /// # Returns
     ///
-    /// A [`ValidationLimits`] value carrying both bounds.
+    /// A [`ValidationLimits`] value carrying `max_depth`, `max_nodes`, and [`DEFAULT_MAX_RULES`].
     #[inline]
     #[must_use]
     pub const fn new(max_depth: u16, max_nodes: u32) -> Self {
-        Self { max_depth, max_nodes }
+        Self { max_depth, max_nodes, rule_limit: DEFAULT_MAX_RULES }
+    }
+
+    /// Returns a copy of these limits with an explicit policy rule count bound.
+    ///
+    /// # Parameters
+    ///
+    /// - `max_rules`: maximum permitted number of rules in one policy.
+    ///
+    /// # Returns
+    ///
+    /// A [`ValidationLimits`] value preserving `max_depth` and `max_nodes` with `max_rules`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_rules(self, max_rules: u32) -> Self {
+        Self { max_depth: self.max_depth, max_nodes: self.max_nodes, rule_limit: max_rules }
     }
 }
 
@@ -147,6 +177,7 @@ impl Default for ValidationLimits {
 }
 
 /// Typed failures returned by arena validation, builder checks, and `const` evaluation.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GateError {
     /// Arena contained zero nodes.
@@ -157,6 +188,13 @@ pub enum GateError {
         count: u32,
         /// Configured maximum node count.
         max_nodes: u32,
+    },
+    /// Policy rule count exceeded the configured `max_rules` limit.
+    RuleLimitExceeded {
+        /// Actual rule count encountered.
+        count: u32,
+        /// Configured maximum rule count.
+        max_rules: u32,
     },
     /// Arena depth exceeded the configured `max_depth` limit.
     DepthLimitExceeded {
@@ -195,6 +233,17 @@ pub enum GateError {
     },
     /// Integer overflow occurred while counting nodes or depth.
     CountOverflow,
+    /// Formatting failed while emitting Rust source code for a gate or policy.
+    CodegenFormat,
+    /// Expanding a shared DAG exceeded the configured serialized or generated expansion limit.
+    ExpansionLimitExceeded {
+        /// Actual expanded element count encountered.
+        count: u32,
+        /// Configured maximum expanded element count.
+        max_expanded: u32,
+    },
+    /// An internal state-machine invariant failed unexpectedly.
+    InternalInvariant,
 }
 
 impl fmt::Display for GateError {
@@ -205,6 +254,12 @@ impl fmt::Display for GateError {
                 write!(
                     formatter,
                     "gate arena node count {count} exceeds limit {max_nodes}"
+                )
+            }
+            Self::RuleLimitExceeded { count, max_rules } => {
+                write!(
+                    formatter,
+                    "policy rule count {count} exceeds limit {max_rules}"
                 )
             }
             Self::DepthLimitExceeded { depth, max_depth } => {
@@ -238,6 +293,16 @@ impl fmt::Display for GateError {
                 )
             }
             Self::CountOverflow => formatter.write_str("gate arena count overflowed"),
+            Self::CodegenFormat => formatter.write_str("failed to format generated gate source"),
+            Self::ExpansionLimitExceeded { count, max_expanded } => {
+                write!(
+                    formatter,
+                    "expanded gate node count {count} exceeds limit {max_expanded}"
+                )
+            }
+            Self::InternalInvariant => {
+                formatter.write_str("internal gate evaluator invariant failed")
+            }
         }
     }
 }

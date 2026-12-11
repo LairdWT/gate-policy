@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- `ValidationLimits::max_rules` (`DEFAULT_MAX_RULES = 1024`), `ValidationLimits::with_max_rules`, and `GateError::RuleLimitExceeded` enforced across `Policy::from_parts`, `const_eval` policy validation, `serde_compact`, and `serde_nested`.
+- `ValidationLimits` limits-aware deserialization helpers `deserialize_compact_gate_with_limits` and `deserialize_compact_policy_with_limits` in `serde_compact`.
+- `Policy` parity methods: `select_first_with_scratch`, `select_first_with_source_scratch`, `select_all_with_scratch`, `try_select_first`, `try_select_first_with_source`, `try_select_all`, `as_ref_policy`, `Policy::simplify_eq`, and `Copy` for `Policy<P, O, NodeStorage, RuleStorage>` when type parameters are `Copy`.
+- Compile-time `const` policy constructors and selectors: `PolicyRef::from_slices_const`, `ConstPolicy::from_arrays_const`, `PolicyRef::as_const_nodes`, `PolicyRef::as_const_rules`, `select_first_const`, `select_first_with_source_const`, and `define_const_policy_selector!`.
+- Explicit-limits gate simplification/lowering methods: `Gate::simplify_with_limits`, `Gate::simplify_eq_with_limits`, and `Gate::normalize_with_limits` (supporting validated depth `> 64`).
+- `GateError::ExpansionLimitExceeded` (`DEFAULT_MAX_SERIALIZED_NODES = 8192`, `DEFAULT_MAX_CODEGEN_BYTES = 262_144`).
+- Runnable crate-root doctests in `src/lib.rs`.
+
+### Changed
+
+- Marked `GateError` as `#[non_exhaustive]`.
+- Added `pub max_rules: u32` field to `ValidationLimits`.
+- `emit_policy_fn` strips one outer parenthesis pair from rule `if` conditions and prefixes unused parameter names with `_` when a policy has zero rules.
+
+### Fixed
+
+- Replaced exponential DAG depth traversal with linear-time bottom-up dynamic programming in `arena`, `policy`, and `const_eval` so shared diamond DAGs validate without hanging.
+- Added bounded iterative expansion counting (`count_expanded_nodes`) before nested `serde` serialization so exponential diamond DAGs fail fast with `GateError::ExpansionLimitExceeded`.
+- Emitted linear `let gate_node_K: bool = ...;` bindings for shared compound DAG nodes in `codegen` and parenthesized operator-containing leaf expressions inside binary operators (`Xor`, `Xnor`, and peers).
+- Enforced arena topology and node limits in `Policy::from_parts` and `const_eval` even when `rules` is empty, rejecting cyclic or forward-referencing `nodes` with `GateError::InvalidChildIndex`.
+- Clarified `README.md` to distinguish generic `GateNode<P>` predicates from `LeafId` `const` indexed evaluation and documented `const` `Policy` APIs.
+
 ## [0.1.1] - 2026-12-11
 
 ### Fixed

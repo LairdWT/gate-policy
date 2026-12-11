@@ -3,8 +3,6 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
-#[cfg(not(feature = "alloc"))]
-use crate::models::HARD_STACK_CAP;
 use crate::models::{GateError, GateNode, NodeIndex, ValidationLimits};
 
 /// Borrowed slice-backed validated gate arena usable in `const` and `#![no_std]` code.
@@ -35,6 +33,40 @@ pub struct Gate<P, Storage> {
 
 impl<P: Copy, Storage: Copy> Copy for Gate<P, Storage> {}
 
+/// Validates topological child ordering and `max_nodes` for a slice, allowing empty arenas.
+///
+/// # Parameters
+///
+/// - `nodes`: contiguous slice of [`GateNode`] entries.
+/// - `limits`: structural node-count limit.
+///
+/// # Returns
+///
+/// The validated node count as `u32` (`0` when `nodes` is empty).
+///
+/// # Errors
+///
+/// Returns [`GateError`] if `nodes` exceeds `limits.max_nodes` or has a non-preceding child index.
+pub(crate) fn validate_topology_only<P>(
+    nodes: &[GateNode<P>],
+    limits: ValidationLimits,
+) -> Result<u32, GateError> {
+    let node_count: u32 =
+        u32::try_from(nodes.len()).map_err(|_conversion_error| GateError::CountOverflow)?;
+    if node_count > limits.max_nodes {
+        return Err(GateError::NodeLimitExceeded {
+            count: node_count,
+            max_nodes: limits.max_nodes,
+        });
+    }
+    for (raw_index, node) in nodes.iter().enumerate() {
+        let current_index: u32 =
+            u32::try_from(raw_index).map_err(|_conversion_error| GateError::CountOverflow)?;
+        validate_node_children(node, current_index)?;
+    }
+    Ok(node_count)
+}
+
 /// Validates a flat node slice against topological ordering, root bounds, and limits.
 ///
 /// # Parameters
@@ -59,21 +91,9 @@ pub fn validate_nodes<P>(
     if nodes.is_empty() {
         return Err(GateError::EmptyArena);
     }
-    let node_count: u32 =
-        u32::try_from(nodes.len()).map_err(|_conversion_error| GateError::CountOverflow)?;
-    if node_count > limits.max_nodes {
-        return Err(GateError::NodeLimitExceeded {
-            count: node_count,
-            max_nodes: limits.max_nodes,
-        });
-    }
+    let node_count: u32 = validate_topology_only(nodes, limits)?;
     if root.get() >= node_count {
         return Err(GateError::InvalidRootIndex { root_index: root.get(), node_count });
-    }
-    for (raw_index, node) in nodes.iter().enumerate() {
-        let current_index: u32 =
-            u32::try_from(raw_index).map_err(|_conversion_error| GateError::CountOverflow)?;
-        validate_node_children(node, current_index)?;
     }
     compute_tree_depth(nodes, root, limits.max_depth)
 }
@@ -307,7 +327,6 @@ fn push_reachable(
 }
 
 /// Computes the depth of one reachable node from already-computed child depths.
-#[cfg(feature = "alloc")]
 fn compute_single_node_depth<P>(node: &GateNode<P>, depths: &[u16]) -> Result<u16, GateError> {
     match node_children(node) {
         NodeChildren::None => Ok(1),
@@ -357,100 +376,41 @@ fn compute_depth_alloc<P>(
     Ok(root_depth)
 }
 
-/// Pushes one `(NodeIndex, depth)` frame onto the fixed `#![no_std]` traversal stack.
+/// Fixed bottom-up DP capacity (2 KiB on stack) used when `alloc` is disabled.
 #[cfg(not(feature = "alloc"))]
-fn push_fixed_frame(
-    stack: &mut [(NodeIndex, u16); HARD_STACK_CAP],
-    stack_len: &mut usize,
-    frame: (NodeIndex, u16),
-    max_depth: u16,
-    hard_cap_u16: u16,
-) -> Result<(), GateError> {
-    let depth: u16 = frame.1;
-    if depth > max_depth {
-        return Err(GateError::DepthLimitExceeded { depth, max_depth });
-    }
-    if usize::from(depth) > HARD_STACK_CAP {
-        return Err(GateError::StackCapacityExceeded {
-            required_depth: depth,
-            capacity: hard_cap_u16,
-        });
-    }
-    let slot: &mut (NodeIndex, u16) =
-        stack
-            .get_mut(*stack_len)
-            .ok_or(GateError::StackCapacityExceeded {
-                required_depth: depth,
-                capacity: hard_cap_u16,
-            })?;
-    *slot = frame;
-    *stack_len = stack_len.checked_add(1).ok_or(GateError::CountOverflow)?;
-    Ok(())
-}
+const NO_ALLOC_DEPTH_CAP: usize = 1024;
 
-/// Computes exact depth iteratively using a fixed `HARD_STACK_CAP` stack.
+/// Fixed `u16` view of [`NO_ALLOC_DEPTH_CAP`] for error reporting without `as` casts.
+#[cfg(not(feature = "alloc"))]
+const NO_ALLOC_DEPTH_CAP_U16: u16 = 1024;
+
+/// Computes exact reachable depth bottom-up using a fixed `[u16; 1024]` scratch table.
 #[cfg(not(feature = "alloc"))]
 fn compute_depth_no_alloc<P>(
     nodes: &[GateNode<P>],
     root: NodeIndex,
     max_depth: u16,
 ) -> Result<u16, GateError> {
-    let hard_cap_u16: u16 =
-        u16::try_from(HARD_STACK_CAP).map_err(|_conversion_error| GateError::CountOverflow)?;
-    let mut stack: [(NodeIndex, u16); HARD_STACK_CAP] = [(NodeIndex::new(0), 0); HARD_STACK_CAP];
-    let mut stack_len: usize = 0;
-    push_fixed_frame(
-        &mut stack,
-        &mut stack_len,
-        (root, 1),
-        max_depth,
-        hard_cap_u16,
-    )?;
-    let mut max_seen_depth: u16 = 1;
-    while let Some(next_len) = stack_len.checked_sub(1) {
-        stack_len = next_len;
-        let frame: (NodeIndex, u16) = *stack.get(stack_len).ok_or(GateError::CountOverflow)?;
-        let current_depth: u16 = frame.1;
-        if current_depth > max_seen_depth {
-            max_seen_depth = current_depth;
-        }
-        let node_usize: usize =
-            usize::try_from(frame.0.get()).map_err(|_conversion_error| GateError::CountOverflow)?;
-        let node: &GateNode<P> = nodes.get(node_usize).ok_or(GateError::CountOverflow)?;
-        match node_children(node) {
-            NodeChildren::None => {}
-            NodeChildren::Unary(child) => {
-                let next_depth: u16 = current_depth
-                    .checked_add(1)
-                    .ok_or(GateError::CountOverflow)?;
-                push_fixed_frame(
-                    &mut stack,
-                    &mut stack_len,
-                    (child, next_depth),
-                    max_depth,
-                    hard_cap_u16,
-                )?;
-            }
-            NodeChildren::Binary(left, right) => {
-                let next_depth: u16 = current_depth
-                    .checked_add(1)
-                    .ok_or(GateError::CountOverflow)?;
-                push_fixed_frame(
-                    &mut stack,
-                    &mut stack_len,
-                    (right, next_depth),
-                    max_depth,
-                    hard_cap_u16,
-                )?;
-                push_fixed_frame(
-                    &mut stack,
-                    &mut stack_len,
-                    (left, next_depth),
-                    max_depth,
-                    hard_cap_u16,
-                )?;
-            }
-        }
+    let root_usize: usize =
+        usize::try_from(root.get()).map_err(|_conversion_error| GateError::CountOverflow)?;
+    let required_len: usize = root_usize.checked_add(1).ok_or(GateError::CountOverflow)?;
+    if required_len > NO_ALLOC_DEPTH_CAP {
+        let required_u16: u16 = u16::try_from(required_len).unwrap_or(u16::MAX);
+        return Err(GateError::StackCapacityExceeded {
+            required_depth: required_u16,
+            capacity: NO_ALLOC_DEPTH_CAP_U16,
+        });
     }
-    Ok(max_seen_depth)
+    let mut depths: [u16; NO_ALLOC_DEPTH_CAP] = [0_u16; NO_ALLOC_DEPTH_CAP];
+    let prefix: &[GateNode<P>] = nodes.get(..required_len).ok_or(GateError::CountOverflow)?;
+    for (index, node) in prefix.iter().enumerate() {
+        let node_depth: u16 = compute_single_node_depth(node, &depths)?;
+        let depth_slot: &mut u16 = depths.get_mut(index).ok_or(GateError::CountOverflow)?;
+        *depth_slot = node_depth;
+    }
+    let root_depth: u16 = *depths.get(root_usize).ok_or(GateError::CountOverflow)?;
+    if root_depth > max_depth {
+        return Err(GateError::DepthLimitExceeded { depth: root_depth, max_depth });
+    }
+    Ok(root_depth)
 }

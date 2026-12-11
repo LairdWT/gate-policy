@@ -2,59 +2,141 @@
 
 use crate::arena::{ConstGate, GateRef};
 use crate::models::{
-    EvalFrame, EvalStage, GateError, GateNode, HARD_STACK_CAP, LeafId, NodeIndex, ValidationLimits,
+    EvalFrame, EvalStage, GateError, GateNode, HARD_STACK_CAP, LeafId, NodeIndex, SelectionSource,
+    ValidationLimits,
 };
+use crate::policy::{ConstPolicy, PolicyRef, PolicyRule};
+
+/// Fixed bottom-up DP capacity (1 KiB on stack) for `const` depth validation.
+const CONST_DEPTH_CAP: usize = 512;
+
+/// Fixed `u16` view of [`CONST_DEPTH_CAP`] for error reporting without `as` casts.
+const CONST_DEPTH_CAP_U16: u16 = 512;
 
 /// Compile-time `u16` conversion of `HARD_STACK_CAP` without `as` casts.
-const HARD_STACK_CAP_U16: u16 = hard_stack_cap_u16();
+const HARD_STACK_CAP_U16: u16 = usize_to_u16_saturating_const(HARD_STACK_CAP);
 
-/// Converts `HARD_STACK_CAP` to `u16` in `const` context without `as` or traits.
-const fn hard_stack_cap_u16() -> u16 {
-    let mut remaining: usize = HARD_STACK_CAP;
+/// Converts `usize` to `u16` in `const` context, saturating at `u16::MAX` without `as` casts.
+const fn usize_to_u16_saturating_const(mut remaining: usize) -> u16 {
     let mut result: u16 = 0;
+    let mut bit: u32 = 0;
     while remaining > 0 {
-        remaining = match remaining.checked_sub(1) {
-            Some(next_remaining) => next_remaining,
-            None => break,
-        };
-        result = match result.checked_add(1) {
-            Some(next_result) => next_result,
+        if bit >= 16 {
+            return u16::MAX;
+        }
+        if (remaining & 1) != 0 {
+            let bit_power: u16 = match 1_u16.checked_shl(bit) {
+                Some(power) => power,
+                None => return u16::MAX,
+            };
+            result = match result.checked_add(bit_power) {
+                Some(next_result) => next_result,
+                None => return u16::MAX,
+            };
+        }
+        remaining = match remaining.checked_shr(1) {
+            Some(shifted) => shifted,
             None => return u16::MAX,
         };
+        if remaining > 0 {
+            bit = match bit.checked_add(1) {
+                Some(next_bit) => next_bit,
+                None => return u16::MAX,
+            };
+        }
     }
     result
 }
 
-/// Reads an immutable element at `target` from a slice in `const` context without indexing.
-const fn get_by_u32<Item>(mut remaining: &[Item], target: u32) -> Option<&Item> {
-    let mut current: u32 = 0;
-    while let Some((first, tail)) = remaining.split_first() {
-        if current == target {
-            return Some(first);
+/// Converts `usize` to `u32` in `const` context without `as` casts.
+const fn usize_to_u32_const(mut remaining: usize) -> Option<u32> {
+    let mut result: u32 = 0;
+    let mut bit: u32 = 0;
+    while remaining > 0 {
+        if bit >= 32 {
+            return None;
         }
-        current = match current.checked_add(1) {
-            Some(next_index) => next_index,
+        if (remaining & 1) != 0 {
+            let bit_power: u32 = match 1_u32.checked_shl(bit) {
+                Some(power) => power,
+                None => return None,
+            };
+            result = match result.checked_add(bit_power) {
+                Some(next_result) => next_result,
+                None => return None,
+            };
+        }
+        remaining = match remaining.checked_shr(1) {
+            Some(shifted) => shifted,
             None => return None,
         };
-        remaining = tail;
+        if remaining > 0 {
+            bit = match bit.checked_add(1) {
+                Some(next_bit) => next_bit,
+                None => return None,
+            };
+        }
     }
-    None
+    Some(result)
+}
+
+/// Converts `u32` to `usize` in `const` context without `as` casts.
+const fn u32_to_usize_const(mut remaining: u32) -> Option<usize> {
+    let mut result: usize = 0;
+    let mut bit: u32 = 0;
+    while remaining > 0 {
+        if (remaining & 1) != 0 {
+            let bit_power: usize = match 1_usize.checked_shl(bit) {
+                Some(power) => power,
+                None => return None,
+            };
+            result = match result.checked_add(bit_power) {
+                Some(next_result) => next_result,
+                None => return None,
+            };
+        }
+        remaining = match remaining.checked_shr(1) {
+            Some(shifted) => shifted,
+            None => return None,
+        };
+        if remaining > 0 {
+            bit = match bit.checked_add(1) {
+                Some(next_bit) => next_bit,
+                None => return None,
+            };
+        }
+    }
+    Some(result)
+}
+
+/// Reads an immutable element at `target` from a slice in `const` context without indexing.
+const fn get_by_usize<Item>(items: &[Item], target: usize) -> Option<&Item> {
+    match items.split_at_checked(target) {
+        Some((_, suffix)) => match suffix.split_first() {
+            Some((item, _)) => Some(item),
+            None => None,
+        },
+        None => None,
+    }
+}
+
+/// Reads an immutable element at `target` from a slice in `const` context without indexing.
+const fn get_by_u32<Item>(items: &[Item], target: u32) -> Option<&Item> {
+    let target_usize: usize = match u32_to_usize_const(target) {
+        Some(index) => index,
+        None => return None,
+    };
+    get_by_usize(items, target_usize)
 }
 
 /// Reads a boolean leaf value at `target` from a slice in `const` context without indexing.
-const fn get_bool_by_u16(mut remaining: &[bool], target: u16) -> Option<bool> {
-    let mut current: u16 = 0;
-    while let Some((first, tail)) = remaining.split_first() {
-        if current == target {
-            return Some(*first);
-        }
-        current = match current.checked_add(1) {
-            Some(next_index) => next_index,
-            None => return None,
-        };
-        remaining = tail;
+const fn get_bool_by_u16(items: &[bool], target: u16) -> Option<bool> {
+    let [low_byte, high_byte]: [u8; 2] = target.to_le_bytes();
+    let target_u32: u32 = u32::from_le_bytes([low_byte, high_byte, 0, 0]);
+    match get_by_u32(items, target_u32) {
+        Some(value) => Some(*value),
+        None => None,
     }
-    None
 }
 
 /// Returns a mutable reference to `items` at `target` in `const` context without indexing.
@@ -99,6 +181,36 @@ const fn validate_node_children<Payload>(
     }
 }
 
+/// Validates topological child ordering and `max_nodes` in `const` context, allowing empty arenas.
+const fn validate_topology_only_const<Payload>(
+    nodes: &[GateNode<Payload>],
+    limits: ValidationLimits,
+) -> Result<u32, GateError> {
+    let total_nodes: u32 = match usize_to_u32_const(nodes.len()) {
+        Some(count) => count,
+        None => return Err(GateError::CountOverflow),
+    };
+    if total_nodes > limits.max_nodes {
+        return Err(GateError::NodeLimitExceeded {
+            count: total_nodes,
+            max_nodes: limits.max_nodes,
+        });
+    }
+    let mut node_index: u32 = 0;
+    let mut remaining: &[GateNode<Payload>] = nodes;
+    while let Some((node, tail)) = remaining.split_first() {
+        if let Err(error) = validate_node_children(node_index, node) {
+            return Err(error);
+        }
+        node_index = match node_index.checked_add(1) {
+            Some(next_index) => next_index,
+            None => return Err(GateError::CountOverflow),
+        };
+        remaining = tail;
+    }
+    Ok(total_nodes)
+}
+
 /// Validates non-emptiness, topological child ordering, node count limit, and root bounds.
 const fn validate_topology<Payload>(
     nodes: &[GateNode<Payload>],
@@ -108,89 +220,32 @@ const fn validate_topology<Payload>(
     if nodes.is_empty() {
         return Err(GateError::EmptyArena);
     }
-    let mut node_count: u32 = 0;
-    let mut remaining: &[GateNode<Payload>] = nodes;
-    while let Some((node, tail)) = remaining.split_first() {
-        if let Err(error) = validate_node_children(node_count, node) {
-            return Err(error);
-        }
-        node_count = match node_count.checked_add(1) {
-            Some(next_count) => next_count,
-            None => return Err(GateError::CountOverflow),
-        };
-        remaining = tail;
-    }
-    if node_count > limits.max_nodes {
-        return Err(GateError::NodeLimitExceeded {
-            count: node_count,
-            max_nodes: limits.max_nodes,
-        });
-    }
+    let node_count: u32 = match validate_topology_only_const(nodes, limits) {
+        Ok(count) => count,
+        Err(error) => return Err(error),
+    };
     if root.get() >= node_count {
         return Err(GateError::InvalidRootIndex { root_index: root.get(), node_count });
     }
     Ok(())
 }
 
-/// Checks depth against configured `max_depth` and fixed `HARD_STACK_CAP`.
-const fn check_depth_bounds(depth: u16, max_depth: u16) -> Result<(), GateError> {
-    if depth > max_depth {
-        return Err(GateError::DepthLimitExceeded { depth, max_depth });
-    }
-    if depth > HARD_STACK_CAP_U16 {
-        return Err(GateError::StackCapacityExceeded {
-            required_depth: depth,
-            capacity: HARD_STACK_CAP_U16,
-        });
-    }
-    Ok(())
-}
-
-/// Pushes one `(node_index, depth)` frame onto the fixed depth-measurement stack.
-const fn push_depth_frame(
-    stack: &mut [(NodeIndex, u16)],
-    stack_len: &mut usize,
-    node_index: NodeIndex,
-    depth: u16,
-    max_depth: u16,
-) -> Result<(), GateError> {
-    if let Err(error) = check_depth_bounds(depth, max_depth) {
-        return Err(error);
-    }
-    let write_index: usize = *stack_len;
-    let slot: &mut (NodeIndex, u16) = match get_mut_by_usize(stack, write_index) {
-        Some(slot_ref) => slot_ref,
-        None => {
-            return Err(GateError::StackCapacityExceeded {
-                required_depth: depth,
-                capacity: HARD_STACK_CAP_U16,
-            });
-        }
-    };
-    *slot = (node_index, depth);
-    *stack_len = match write_index.checked_add(1) {
-        Some(next_len) => next_len,
-        None => return Err(GateError::CountOverflow),
-    };
-    Ok(())
-}
-
-/// Pushes children of `node` onto the fixed depth-measurement stack at `parent_depth + 1`.
-const fn push_node_children<Payload>(
-    stack: &mut [(NodeIndex, u16)],
-    stack_len: &mut usize,
+/// Computes the depth of one node in `const` context from already-computed child depths.
+const fn compute_const_node_depth<Payload>(
     node: &GateNode<Payload>,
-    parent_depth: u16,
-    max_depth: u16,
-) -> Result<(), GateError> {
+    depths: &[u16],
+) -> Result<u16, GateError> {
     match node {
-        GateNode::True | GateNode::False | GateNode::Leaf(_) => Ok(()),
+        GateNode::True | GateNode::False | GateNode::Leaf(_) => Ok(1),
         GateNode::Not(child) => {
-            let next_depth: u16 = match parent_depth.checked_add(1) {
-                Some(value) => value,
+            let child_depth: u16 = match get_by_u32(depths, child.get()) {
+                Some(value) => *value,
                 None => return Err(GateError::CountOverflow),
             };
-            push_depth_frame(stack, stack_len, *child, next_depth, max_depth)
+            match child_depth.checked_add(1) {
+                Some(depth) => Ok(depth),
+                None => Err(GateError::CountOverflow),
+            }
         }
         GateNode::And(left, right)
         | GateNode::Or(left, right)
@@ -199,59 +254,172 @@ const fn push_node_children<Payload>(
         | GateNode::Nor(left, right)
         | GateNode::Implies(left, right)
         | GateNode::Xnor(left, right) => {
-            let next_depth: u16 = match parent_depth.checked_add(1) {
-                Some(value) => value,
+            let left_depth: u16 = match get_by_u32(depths, left.get()) {
+                Some(value) => *value,
                 None => return Err(GateError::CountOverflow),
             };
-            if let Err(error) = push_depth_frame(stack, stack_len, *right, next_depth, max_depth) {
-                return Err(error);
+            let right_depth: u16 = match get_by_u32(depths, right.get()) {
+                Some(value) => *value,
+                None => return Err(GateError::CountOverflow),
+            };
+            let deepest_child: u16 = if left_depth >= right_depth {
+                left_depth
+            } else {
+                right_depth
+            };
+            match deepest_child.checked_add(1) {
+                Some(depth) => Ok(depth),
+                None => Err(GateError::CountOverflow),
             }
-            if left.get() != right.get() {
-                return push_depth_frame(stack, stack_len, *left, next_depth, max_depth);
-            }
-            Ok(())
         }
     }
 }
 
-/// Computes exact tree depth from `root` iteratively on a fixed-capacity stack.
+/// Computes bottom-up node depths for indices `0..=max_root` into `depths`.
+const fn compute_depths_prefix<Payload>(
+    nodes: &[GateNode<Payload>],
+    max_root: NodeIndex,
+    depths: &mut [u16; CONST_DEPTH_CAP],
+) -> Result<(), GateError> {
+    let max_root_usize: usize = match u32_to_usize_const(max_root.get()) {
+        Some(index) => index,
+        None => return Err(GateError::CountOverflow),
+    };
+    let required_len: usize = match max_root_usize.checked_add(1) {
+        Some(len) => len,
+        None => return Err(GateError::CountOverflow),
+    };
+    if required_len > CONST_DEPTH_CAP {
+        return Err(GateError::StackCapacityExceeded {
+            required_depth: usize_to_u16_saturating_const(required_len),
+            capacity: CONST_DEPTH_CAP_U16,
+        });
+    }
+    let mut current_index: usize = 0;
+    while current_index < required_len {
+        let node: &GateNode<Payload> = match get_by_usize(nodes, current_index) {
+            Some(found) => found,
+            None => return Err(GateError::CountOverflow),
+        };
+        let node_depth: u16 = match compute_const_node_depth(node, depths) {
+            Ok(depth) => depth,
+            Err(error) => return Err(error),
+        };
+        let slot: &mut u16 = match get_mut_by_usize(depths, current_index) {
+            Some(slot_ref) => slot_ref,
+            None => return Err(GateError::CountOverflow),
+        };
+        *slot = node_depth;
+        current_index = match current_index.checked_add(1) {
+            Some(next_index) => next_index,
+            None => return Err(GateError::CountOverflow),
+        };
+    }
+    Ok(())
+}
+
+/// Computes exact tree depth from `root` in one linear bottom-up DP pass over `0..=root`.
 const fn measure_depth_from_root<Payload>(
     nodes: &[GateNode<Payload>],
     root: NodeIndex,
     limits: ValidationLimits,
 ) -> Result<u16, GateError> {
-    let mut stack: [(NodeIndex, u16); HARD_STACK_CAP] = [(NodeIndex::new(0), 0); HARD_STACK_CAP];
-    let mut stack_len: usize = 0;
-    if let Err(error) = push_depth_frame(&mut stack, &mut stack_len, root, 1, limits.max_depth) {
+    if limits.max_depth == 0 {
+        return Err(GateError::DepthLimitExceeded { depth: 1, max_depth: 0 });
+    }
+    let mut depths: [u16; CONST_DEPTH_CAP] = [0_u16; CONST_DEPTH_CAP];
+    if let Err(error) = compute_depths_prefix(nodes, root, &mut depths) {
         return Err(error);
     }
-    let mut max_seen: u16 = 1;
-    while stack_len > 0 {
-        let pop_index: usize = match stack_len.checked_sub(1) {
-            Some(index) => index,
-            None => break,
-        };
-        stack_len = pop_index;
-        let frame: (NodeIndex, u16) = match get_mut_by_usize(&mut stack, pop_index) {
-            Some(slot_ref) => *slot_ref,
-            None => return Err(GateError::CountOverflow),
-        };
-        let node_index: NodeIndex = frame.0;
-        let depth: u16 = frame.1;
-        if depth > max_seen {
-            max_seen = depth;
-        }
-        let node: &GateNode<Payload> = match get_by_u32(nodes, node_index.get()) {
-            Some(found) => found,
-            None => return Err(GateError::CountOverflow),
-        };
-        if let Err(error) =
-            push_node_children(&mut stack, &mut stack_len, node, depth, limits.max_depth)
-        {
-            return Err(error);
-        }
+    let root_depth: u16 = match get_by_u32(&depths, root.get()) {
+        Some(depth) => *depth,
+        None => return Err(GateError::CountOverflow),
+    };
+    if root_depth > limits.max_depth {
+        return Err(GateError::DepthLimitExceeded {
+            depth: root_depth,
+            max_depth: limits.max_depth,
+        });
     }
-    Ok(max_seen)
+    Ok(root_depth)
+}
+
+/// Validates rule bounds and computes the maximum rule depth from `nodes`.
+const fn validate_policy_rules_and_depth<Predicate, Outcome>(
+    nodes: &[GateNode<Predicate>],
+    node_count: u32,
+    rules: &[PolicyRule<Outcome>],
+    max_depth_limit: u16,
+) -> Result<u16, GateError> {
+    if rules.is_empty() {
+        return Ok(0);
+    }
+    if nodes.is_empty() {
+        return Err(GateError::EmptyArena);
+    }
+    if max_depth_limit == 0 {
+        return Err(GateError::DepthLimitExceeded { depth: 1, max_depth: 0 });
+    }
+    let mut max_root: NodeIndex = NodeIndex::new(0);
+    let mut remaining_scan: &[PolicyRule<Outcome>] = rules;
+    while let Some((rule, tail)) = remaining_scan.split_first() {
+        if rule.gate_root.get() >= node_count {
+            return Err(GateError::InvalidRootIndex {
+                root_index: rule.gate_root.get(),
+                node_count,
+            });
+        }
+        if rule.gate_root.get() > max_root.get() {
+            max_root = rule.gate_root;
+        }
+        remaining_scan = tail;
+    }
+    let mut depths: [u16; CONST_DEPTH_CAP] = [0_u16; CONST_DEPTH_CAP];
+    if let Err(error) = compute_depths_prefix(nodes, max_root, &mut depths) {
+        return Err(error);
+    }
+    let mut max_rule_depth: u16 = 0;
+    let mut remaining_rules: &[PolicyRule<Outcome>] = rules;
+    while let Some((rule, tail)) = remaining_rules.split_first() {
+        let rule_depth: u16 = match get_by_u32(&depths, rule.gate_root.get()) {
+            Some(depth) => *depth,
+            None => return Err(GateError::CountOverflow),
+        };
+        if rule_depth > max_depth_limit {
+            return Err(GateError::DepthLimitExceeded {
+                depth: rule_depth,
+                max_depth: max_depth_limit,
+            });
+        }
+        if rule_depth > max_rule_depth {
+            max_rule_depth = rule_depth;
+        }
+        remaining_rules = tail;
+    }
+    Ok(max_rule_depth)
+}
+
+/// Validates shared `nodes` topology, rule bounds, and rule depths in `const` context.
+const fn validate_policy_const<Predicate, Outcome>(
+    nodes: &[GateNode<Predicate>],
+    rules: &[PolicyRule<Outcome>],
+    limits: ValidationLimits,
+) -> Result<u16, GateError> {
+    let rule_count: u32 = match usize_to_u32_const(rules.len()) {
+        Some(count) => count,
+        None => return Err(GateError::CountOverflow),
+    };
+    if rule_count > limits.rule_limit {
+        return Err(GateError::RuleLimitExceeded {
+            count: rule_count,
+            max_rules: limits.rule_limit,
+        });
+    }
+    let node_count: u32 = match validate_topology_only_const(nodes, limits) {
+        Ok(count) => count,
+        Err(error) => return Err(error),
+    };
+    validate_policy_rules_and_depth(nodes, node_count, rules, limits.max_depth)
 }
 
 /// Returns the short-circuited boolean outcome for a binary node given `left_value`, if any.
@@ -540,6 +708,26 @@ pub const fn validate_nodes_const<P>(
     measure_depth_from_root(nodes, root, limits)
 }
 
+/// Evaluates an already-validated `LeafId` node slice in `const` context without re-validating.
+const fn evaluate_validated_const_nodes(
+    nodes: &[GateNode<LeafId>],
+    root: NodeIndex,
+    depth: u16,
+    leaf_values: &[bool],
+) -> Result<bool, GateError> {
+    if depth > HARD_STACK_CAP_U16 {
+        return Err(GateError::StackCapacityExceeded {
+            required_depth: depth,
+            capacity: HARD_STACK_CAP_U16,
+        });
+    }
+    let mut machine: ConstEvalMachine = match ConstEvalMachine::new(root, depth) {
+        Ok(initialized) => initialized,
+        Err(error) => return Err(error),
+    };
+    machine.run(nodes, leaf_values)
+}
+
 /// Evaluates a validated `LeafId` node slice in a `const` context against `leaf_values`.
 ///
 /// # Parameters
@@ -564,11 +752,7 @@ pub const fn evaluate_const_nodes(
         Ok(depth) => depth,
         Err(error) => return Err(error),
     };
-    let mut machine: ConstEvalMachine = match ConstEvalMachine::new(root, validated_depth) {
-        Ok(initialized) => initialized,
-        Err(error) => return Err(error),
-    };
-    machine.run(nodes, leaf_values)
+    evaluate_validated_const_nodes(nodes, root, validated_depth, leaf_values)
 }
 
 impl<'nodes, P> GateRef<'nodes, P> {
@@ -653,7 +837,7 @@ impl GateRef<'_, LeafId> {
     ///
     /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds.
     pub const fn evaluate_const(&self, leaf_values: &[bool]) -> Result<bool, GateError> {
-        evaluate_const_nodes(self.nodes, self.root, leaf_values)
+        evaluate_validated_const_nodes(self.nodes, self.root, self.depth, leaf_values)
     }
 }
 
@@ -670,8 +854,239 @@ impl<const N: usize> ConstGate<LeafId, N> {
     ///
     /// # Errors
     ///
-    /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds.
+    /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds,
+    /// or [`GateError::StackCapacityExceeded`] if `self.depth() > HARD_STACK_CAP`.
     pub const fn evaluate_const(&self, leaf_values: &[bool]) -> Result<bool, GateError> {
-        evaluate_const_nodes(&self.nodes, self.root, leaf_values)
+        evaluate_validated_const_nodes(&self.nodes, self.root, self.depth, leaf_values)
+    }
+}
+
+/// Evaluates ordered `rules` against `nodes` and `leaf_values` in `const` context with fallback.
+const fn select_first_const_slices<'rule, Outcome>(
+    nodes: &[GateNode<LeafId>],
+    rules: &'rule [PolicyRule<Outcome>],
+    fallback: &'rule Outcome,
+    max_depth: u16,
+    leaf_values: &[bool],
+) -> Result<(&'rule Outcome, SelectionSource), GateError> {
+    if max_depth > HARD_STACK_CAP_U16 {
+        return Err(GateError::StackCapacityExceeded {
+            required_depth: max_depth,
+            capacity: HARD_STACK_CAP_U16,
+        });
+    }
+    let mut rule_index: usize = 0;
+    let mut remaining: &'rule [PolicyRule<Outcome>] = rules;
+    while let Some((rule, tail)) = remaining.split_first() {
+        let matched: bool =
+            match evaluate_validated_const_nodes(nodes, rule.gate_root, max_depth, leaf_values) {
+                Ok(outcome) => outcome,
+                Err(error) => return Err(error),
+            };
+        if matched {
+            return Ok((&rule.outcome, SelectionSource::Rule(rule_index)));
+        }
+        rule_index = match rule_index.checked_add(1) {
+            Some(next_index) => next_index,
+            None => return Err(GateError::CountOverflow),
+        };
+        remaining = tail;
+    }
+    Ok((fallback, SelectionSource::Fallback))
+}
+
+impl<'arena, P, O: Copy> PolicyRef<'arena, P, O> {
+    /// Validates `nodes` and `rules` at compile time and returns a [`PolicyRef`].
+    ///
+    /// `O: Copy` is required on stable Rust 1.95.0 because returning `Err` inside a `const fn`
+    /// drops `fallback` (`E0493`).
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: borrowed topological slice of [`GateNode`] entries.
+    /// - `rules`: ordered slice of [`PolicyRule`] entries referencing roots inside `nodes`.
+    /// - `fallback`: mandatory outcome returned when no rule matches.
+    /// - `limits`: structural depth, node-count, and rule-count bounds.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`PolicyRef`] usable in `const` and `static` items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if validation fails.
+    pub const fn from_slices_const(
+        nodes: &'arena [GateNode<P>],
+        rules: &'arena [PolicyRule<O>],
+        fallback: O,
+        limits: ValidationLimits,
+    ) -> Result<Self, GateError> {
+        let max_depth: u16 = match validate_policy_const(nodes, rules, limits) {
+            Ok(depth) => depth,
+            Err(error) => return Err(error),
+        };
+        Ok(Self::from_validated_unchecked(
+            nodes, rules, fallback, max_depth,
+        ))
+    }
+}
+
+impl<'arena, P, O> PolicyRef<'arena, P, O> {
+    /// Returns the underlying validated node slice in a `const` context.
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of all [`GateNode`] entries in topological order.
+    #[inline]
+    #[must_use]
+    pub const fn as_const_nodes(&self) -> &'arena [GateNode<P>] {
+        self.nodes
+    }
+
+    /// Returns the underlying ordered rule slice in a `const` context.
+    ///
+    /// # Returns
+    ///
+    /// Borrowed slice of all [`PolicyRule`] entries.
+    #[inline]
+    #[must_use]
+    pub const fn as_const_rules(&self) -> &'arena [PolicyRule<O>] {
+        self.rules
+    }
+}
+
+impl<P: Copy, O: Copy, const N: usize, const R: usize> ConstPolicy<P, O, N, R> {
+    /// Validates fixed-size `nodes` and `rules` arrays at compile time and returns a [`ConstPolicy`].
+    ///
+    /// `P: Copy` and `O: Copy` are required on stable Rust 1.95.0 because returning `Err` inside
+    /// a `const fn` drops owned arrays and `fallback` (`E0493`).
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: fixed-size topological array of [`GateNode`] entries.
+    /// - `rules`: fixed-size ordered array of [`PolicyRule`] entries.
+    /// - `fallback`: mandatory outcome returned when no rule matches.
+    /// - `limits`: structural depth, node-count, and rule-count bounds.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`ConstPolicy`] usable in `const` and `static` items.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if validation fails.
+    pub const fn from_arrays_const(
+        nodes: [GateNode<P>; N],
+        rules: [PolicyRule<O>; R],
+        fallback: O,
+        limits: ValidationLimits,
+    ) -> Result<Self, GateError> {
+        let max_depth: u16 = match validate_policy_const(&nodes, &rules, limits) {
+            Ok(depth) => depth,
+            Err(error) => return Err(error),
+        };
+        Ok(Self::from_validated_unchecked(
+            nodes, rules, fallback, max_depth,
+        ))
+    }
+}
+
+impl<O> PolicyRef<'_, LeafId, O> {
+    /// Evaluates this `LeafId` policy in a `const` context and returns the first matching outcome or fallback.
+    ///
+    /// # Parameters
+    ///
+    /// - `leaf_values`: boolean slice indexed by [`LeafId`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(&O)` pointing to the winning rule's outcome or `self.fallback()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds,
+    /// or [`GateError::StackCapacityExceeded`] if `self.max_depth() > HARD_STACK_CAP`.
+    pub const fn select_first_const(&self, leaf_values: &[bool]) -> Result<&O, GateError> {
+        match self.select_first_with_source_const(leaf_values) {
+            Ok((outcome, _source)) => Ok(outcome),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Evaluates this `LeafId` policy in a `const` context and returns the outcome plus [`SelectionSource`].
+    ///
+    /// # Parameters
+    ///
+    /// - `leaf_values`: boolean slice indexed by [`LeafId`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok((&O, SelectionSource))` naming either `Rule(index)` or `Fallback`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds,
+    /// or [`GateError::StackCapacityExceeded`] if `self.max_depth() > HARD_STACK_CAP`.
+    pub const fn select_first_with_source_const(
+        &self,
+        leaf_values: &[bool],
+    ) -> Result<(&O, SelectionSource), GateError> {
+        select_first_const_slices(
+            self.nodes,
+            self.rules,
+            &self.fallback,
+            self.max_depth,
+            leaf_values,
+        )
+    }
+}
+
+impl<O, const N: usize, const R: usize> ConstPolicy<LeafId, O, N, R> {
+    /// Evaluates this fixed-array `LeafId` policy in a `const` context and returns the first match or fallback.
+    ///
+    /// # Parameters
+    ///
+    /// - `leaf_values`: boolean slice indexed by [`LeafId`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok(&O)` pointing to the winning rule's outcome or `self.fallback()`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds,
+    /// or [`GateError::StackCapacityExceeded`] if `self.max_depth() > HARD_STACK_CAP`.
+    pub const fn select_first_const(&self, leaf_values: &[bool]) -> Result<&O, GateError> {
+        match self.select_first_with_source_const(leaf_values) {
+            Ok((outcome, _source)) => Ok(outcome),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Evaluates this fixed-array `LeafId` policy in a `const` context and returns the outcome plus [`SelectionSource`].
+    ///
+    /// # Parameters
+    ///
+    /// - `leaf_values`: boolean slice indexed by [`LeafId`].
+    ///
+    /// # Returns
+    ///
+    /// `Ok((&O, SelectionSource))` naming either `Rule(index)` or `Fallback`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::MissingLeafBit`] if a referenced [`LeafId`] is out of bounds,
+    /// or [`GateError::StackCapacityExceeded`] if `self.max_depth() > HARD_STACK_CAP`.
+    pub const fn select_first_with_source_const(
+        &self,
+        leaf_values: &[bool],
+    ) -> Result<(&O, SelectionSource), GateError> {
+        select_first_const_slices(
+            &self.nodes,
+            &self.rules,
+            &self.fallback,
+            self.max_depth,
+            leaf_values,
+        )
     }
 }

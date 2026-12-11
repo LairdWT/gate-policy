@@ -67,11 +67,9 @@ where
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_struct(
-            "CompactGate",
-            COMPACT_GATE_FIELDS,
-            CompactGateVisitor::<P>(PhantomData),
-        )
+        let gate: OwnedGate<P> =
+            deserialize_compact_gate_with_limits(deserializer, ValidationLimits::DEFAULT)?;
+        Ok(Self(gate))
     }
 }
 
@@ -125,11 +123,9 @@ where
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_struct(
-            "CompactPolicy",
-            COMPACT_POLICY_FIELDS,
-            CompactPolicyVisitor::<P, O>(PhantomData),
-        )
+        let policy: OwnedPolicy<P, O> =
+            deserialize_compact_policy_with_limits(deserializer, ValidationLimits::DEFAULT)?;
+        Ok(Self(policy))
     }
 }
 
@@ -526,7 +522,10 @@ impl Visitor<'_> for CompactGateFieldVisitor {
 }
 
 #[cfg(feature = "alloc")]
-struct CompactGateVisitor<P>(PhantomData<fn() -> P>);
+struct CompactGateVisitor<P> {
+    limits: ValidationLimits,
+    _marker: PhantomData<fn() -> P>,
+}
 
 #[cfg(feature = "alloc")]
 impl<'de, P> Visitor<'de> for CompactGateVisitor<P>
@@ -543,7 +542,7 @@ where
     where
         Seq: SeqAccess<'de>,
     {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
+        let limits: ValidationLimits = self.limits;
         let Some(nodes): Option<Vec<GateNode<P>>> =
             seq.next_element_seed(CompactNodesSeed { limits, _marker: PhantomData })?
         else {
@@ -561,7 +560,7 @@ where
     where
         Map: MapAccess<'de>,
     {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
+        let limits: ValidationLimits = self.limits;
         let mut nodes: Option<Vec<GateNode<P>>> = None;
         let mut root: Option<u32> = None;
         while let Some(field) = map.next_key::<CompactGateField>()? {
@@ -720,30 +719,39 @@ where
 }
 
 #[cfg(feature = "alloc")]
-struct CompactRulesVec<O>(Vec<PolicyRule<O>>);
+struct CompactRulesSeed<O> {
+    limits: ValidationLimits,
+    _marker: PhantomData<fn() -> O>,
+}
 
 #[cfg(feature = "alloc")]
-impl<'de, O> Deserialize<'de> for CompactRulesVec<O>
+impl<'de, O> DeserializeSeed<'de> for CompactRulesSeed<O>
 where
     O: Deserialize<'de>,
 {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    type Value = Vec<PolicyRule<O>>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: Deserializer<'de>,
     {
-        deserializer.deserialize_seq(CompactRulesVisitor::<O>(PhantomData))
+        deserializer
+            .deserialize_seq(CompactRulesVisitor::<O> { limits: self.limits, _marker: PhantomData })
     }
 }
 
 #[cfg(feature = "alloc")]
-struct CompactRulesVisitor<O>(PhantomData<fn() -> O>);
+struct CompactRulesVisitor<O> {
+    limits: ValidationLimits,
+    _marker: PhantomData<fn() -> O>,
+}
 
 #[cfg(feature = "alloc")]
 impl<'de, O> Visitor<'de> for CompactRulesVisitor<O>
 where
     O: Deserialize<'de>,
 {
-    type Value = CompactRulesVec<O>;
+    type Value = Vec<PolicyRule<O>>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a sequence of compact policy rules")
@@ -753,11 +761,23 @@ where
     where
         Seq: SeqAccess<'de>,
     {
-        let mut rules: Vec<PolicyRule<O>> = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let max_rules_usize: usize = usize::try_from(self.limits.rule_limit).unwrap_or(usize::MAX);
+        let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_rules_usize);
+        let mut rules: Vec<PolicyRule<O>> = Vec::with_capacity(initial_cap);
         while let Some(owned) = seq.next_element::<CompactRuleOwned<O>>()? {
+            if rules.len() >= max_rules_usize {
+                let count: u32 = u32::try_from(rules.len())
+                    .ok()
+                    .and_then(|len_u32: u32| len_u32.checked_add(1))
+                    .unwrap_or(u32::MAX);
+                return Err(DeError::custom(GateError::RuleLimitExceeded {
+                    count,
+                    max_rules: self.limits.rule_limit,
+                }));
+            }
             rules.push(owned.0);
         }
-        Ok(CompactRulesVec(rules))
+        Ok(rules)
     }
 }
 
@@ -806,7 +826,10 @@ impl Visitor<'_> for CompactPolicyFieldVisitor {
 type OwnedCompactPolicy<P, O> = CompactPolicy<P, O, Vec<GateNode<P>>, Vec<PolicyRule<O>>>;
 
 #[cfg(feature = "alloc")]
-struct CompactPolicyVisitor<P, O>(PhantomData<fn() -> (P, O)>);
+struct CompactPolicyVisitor<P, O> {
+    limits: ValidationLimits,
+    _marker: PhantomData<fn() -> (P, O)>,
+}
 
 #[cfg(feature = "alloc")]
 impl<'de, P, O> Visitor<'de> for CompactPolicyVisitor<P, O>
@@ -824,21 +847,22 @@ where
     where
         Seq: SeqAccess<'de>,
     {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
+        let limits: ValidationLimits = self.limits;
         let Some(nodes): Option<Vec<GateNode<P>>> =
             seq.next_element_seed(CompactNodesSeed { limits, _marker: PhantomData })?
         else {
             return Err(DeError::invalid_length(0, &self));
         };
-        let Some(rules_vec): Option<CompactRulesVec<O>> = seq.next_element()? else {
+        let Some(rules): Option<Vec<PolicyRule<O>>> =
+            seq.next_element_seed(CompactRulesSeed { limits, _marker: PhantomData })?
+        else {
             return Err(DeError::invalid_length(1, &self));
         };
         let Some(fallback): Option<O> = seq.next_element()? else {
             return Err(DeError::invalid_length(2, &self));
         };
         let policy: OwnedPolicy<P, O> =
-            OwnedPolicy::from_parts(nodes, rules_vec.0, fallback, limits)
-                .map_err(DeError::custom)?;
+            OwnedPolicy::from_parts(nodes, rules, fallback, limits).map_err(DeError::custom)?;
         Ok(CompactPolicy(policy))
     }
 
@@ -846,7 +870,7 @@ where
     where
         Map: MapAccess<'de>,
     {
-        let limits: ValidationLimits = ValidationLimits::DEFAULT;
+        let limits: ValidationLimits = self.limits;
         let mut nodes: Option<Vec<GateNode<P>>> = None;
         let mut rules: Option<Vec<PolicyRule<O>>> = None;
         let mut fallback: Option<O> = None;
@@ -864,8 +888,9 @@ where
                     if rules.is_some() {
                         return Err(DeError::duplicate_field("rules"));
                     }
-                    let parsed: CompactRulesVec<O> = map.next_value()?;
-                    rules = Some(parsed.0);
+                    let parsed: Vec<PolicyRule<O>> =
+                        map.next_value_seed(CompactRulesSeed { limits, _marker: PhantomData })?;
+                    rules = Some(parsed);
                 }
                 CompactPolicyField::Fallback => {
                     if fallback.is_some() {
@@ -902,4 +927,67 @@ where
         OwnedPolicy::from_parts(final_nodes, final_rules, final_fallback, limits)
             .map_err(DeError::custom)?;
     Ok(CompactPolicy(policy))
+}
+
+/// Deserializes a compact [`OwnedGate`] from `deserializer` while enforcing explicit `limits`.
+///
+/// # Parameters
+///
+/// - `deserializer`: any `serde` [`Deserializer`] producing the compact gate wire format.
+/// - `limits`: structural depth and node-count bounds enforced during deserialization.
+///
+/// # Returns
+///
+/// A validated [`OwnedGate`] decoded under `limits`.
+///
+/// # Errors
+///
+/// Returns `D::Error` if decoding fails or `limits` are violated.
+#[cfg(feature = "alloc")]
+pub fn deserialize_compact_gate_with_limits<'de, P, D>(
+    deserializer: D,
+    limits: ValidationLimits,
+) -> Result<OwnedGate<P>, D::Error>
+where
+    P: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let compact: CompactGate<P, Vec<GateNode<P>>> = deserializer.deserialize_struct(
+        "CompactGate",
+        COMPACT_GATE_FIELDS,
+        CompactGateVisitor::<P> { limits, _marker: PhantomData },
+    )?;
+    Ok(compact.into_inner())
+}
+
+/// Deserializes a compact [`OwnedPolicy`] from `deserializer` while enforcing explicit `limits`.
+///
+/// # Parameters
+///
+/// - `deserializer`: any `serde` [`Deserializer`] producing the compact policy wire format.
+/// - `limits`: structural depth, node-count, and rule-count bounds enforced during deserialization.
+///
+/// # Returns
+///
+/// A validated [`OwnedPolicy`] decoded under `limits`.
+///
+/// # Errors
+///
+/// Returns `D::Error` if decoding fails or `limits` are violated.
+#[cfg(feature = "alloc")]
+pub fn deserialize_compact_policy_with_limits<'de, P, O, D>(
+    deserializer: D,
+    limits: ValidationLimits,
+) -> Result<OwnedPolicy<P, O>, D::Error>
+where
+    P: Deserialize<'de>,
+    O: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    let compact: OwnedCompactPolicy<P, O> = deserializer.deserialize_struct(
+        "CompactPolicy",
+        COMPACT_POLICY_FIELDS,
+        CompactPolicyVisitor::<P, O> { limits, _marker: PhantomData },
+    )?;
+    Ok(compact.into_inner())
 }

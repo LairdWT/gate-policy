@@ -97,7 +97,7 @@ fn binary_short_circuit<Predicate>(
         }
         GateNode::Xor(_, _) | GateNode::Xnor(_, _) => Ok(None),
         GateNode::True | GateNode::False | GateNode::Leaf(_) | GateNode::Not(_) => {
-            Err(GateError::EmptyArena)
+            Err(GateError::InternalInvariant)
         }
     }
 }
@@ -117,7 +117,7 @@ fn binary_combine<Predicate>(
         GateNode::Implies(_, _) => Ok(!left_value || right_value),
         GateNode::Xnor(_, _) => Ok(left_value == right_value),
         GateNode::True | GateNode::False | GateNode::Leaf(_) | GateNode::Not(_) => {
-            Err(GateError::EmptyArena)
+            Err(GateError::InternalInvariant)
         }
     }
 }
@@ -184,7 +184,7 @@ fn step_apply_not(
     stack_len: &mut usize,
     last_value: &mut Option<bool>,
 ) -> Result<(), GateError> {
-    let child_value: bool = (*last_value).ok_or(GateError::EmptyArena)?;
+    let child_value: bool = (*last_value).ok_or(GateError::InternalInvariant)?;
     *last_value = Some(!child_value);
     *stack_len = top_index;
     Ok(())
@@ -200,7 +200,7 @@ fn step_after_left<Predicate>(
     last_value: &mut Option<bool>,
     required_depth: u16,
 ) -> Result<(), GateError> {
-    let left_value: bool = (*last_value).ok_or(GateError::EmptyArena)?;
+    let left_value: bool = (*last_value).ok_or(GateError::InternalInvariant)?;
     let short_result: Option<bool> = binary_short_circuit(node, left_value)?;
     match short_result {
         Some(value) => {
@@ -227,7 +227,7 @@ fn step_after_right<Predicate>(
     stack_len: &mut usize,
     last_value: &mut Option<bool>,
 ) -> Result<(), GateError> {
-    let right_value: bool = (*last_value).ok_or(GateError::EmptyArena)?;
+    let right_value: bool = (*last_value).ok_or(GateError::InternalInvariant)?;
     let combined_value: bool = binary_combine(node, left_value, right_value)?;
     *last_value = Some(combined_value);
     *stack_len = top_index;
@@ -309,7 +309,7 @@ where
             None => {
                 return match last_value {
                     Some(result) => Ok(Ok(result)),
-                    None => Ok(Err(GateError::EmptyArena)),
+                    None => Ok(Err(GateError::InternalInvariant)),
                 };
             }
             Some(top_index) => {
@@ -476,5 +476,37 @@ where
             Ok(inner) => inner,
             Err(never) => match never {},
         }
+    }
+
+    /// Evaluates the gate iteratively with a fallible leaf callback using a caller-owned `scratch` buffer.
+    ///
+    /// # Parameters
+    ///
+    /// - `scratch`: caller-owned slice of [`EvalFrame`] with length `>= self.depth()`.
+    /// - `evaluate_leaf`: fallible closure returning `Result<bool, E>` per visited leaf.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Ok(bool))` on success, `Ok(Err(GateError))` when `scratch` is too small,
+    /// or `Err(E)` on the first leaf failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first leaf error `E` without evaluating remaining short-circuited leaves.
+    pub fn try_evaluate_with_scratch<E, F>(
+        &self,
+        scratch: &mut [EvalFrame],
+        mut evaluate_leaf: F,
+    ) -> Result<Result<bool, GateError>, E>
+    where
+        F: FnMut(&P) -> Result<bool, E>,
+    {
+        eval_nodes_with_scratch(
+            self.nodes.as_ref(),
+            self.root,
+            self.depth,
+            scratch,
+            &mut evaluate_leaf,
+        )
     }
 }

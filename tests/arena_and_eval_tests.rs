@@ -7,11 +7,12 @@ use gate_policy::arena::OwnedGate;
 #[cfg(feature = "alloc")]
 use gate_policy::policy::OwnedPolicy;
 use gate_policy::{
-    ConstGate, Gate, GateError, GateNode, GateRef, NodeIndex, Policy, PolicyRef, PolicyRule,
-    SelectionSource, SliceTraceSink, TraceEvent, TraceEventKind, ValidationLimits,
+    ConstGate, ConstPolicy, EvalFrame, Gate, GateError, GateNode, GateRef, NodeIndex, Policy,
+    PolicyRef, PolicyRule, SelectionSource, SliceTraceSink, TraceEvent, TraceEventKind,
+    ValidationLimits,
 };
 #[cfg(feature = "alloc")]
-use gate_policy::{EvalFrame, GateBuilder, HARD_STACK_CAP, PolicyBuilder, VecTraceSink};
+use gate_policy::{GateBuilder, HARD_STACK_CAP, PolicyBuilder, VecTraceSink};
 use serde as _;
 use serde_json as _;
 
@@ -450,13 +451,223 @@ fn slice_trace_sink_with_policy_select_first_trace() -> Result<(), GateError> {
     Ok(())
 }
 
+/// Builds a `LEN`-node diamond DAG where each internal node references `prev` twice.
+fn build_diamond_nodes<const LEN: usize>(alternating: bool) -> [GateNode<TwoLeaf>; LEN] {
+    core::array::from_fn(|node_index: usize| {
+        if node_index == 0 {
+            return GateNode::Leaf(TwoLeaf::Left);
+        }
+        let prev_usize: usize = node_index.saturating_sub(1);
+        let prev_u32: u32 = u32::try_from(prev_usize).unwrap_or(0);
+        let child: NodeIndex = NodeIndex::new(prev_u32);
+        if alternating && (node_index & 1) == 0 {
+            GateNode::Or(child, child)
+        } else {
+            GateNode::And(child, child)
+        }
+    })
+}
+
+/// Verifies `Copy` trait bounds for core `Gate` and `Policy` types.
+fn assert_copy_value<Item: Copy>(_item: Item) {}
+
+#[test]
+fn diamond_dag_40_and_63_validation_in_arena_and_policy() -> Result<(), GateError> {
+    let nodes_40_and: [GateNode<TwoLeaf>; 40] = build_diamond_nodes::<40>(false);
+    let nodes_40_alt: [GateNode<TwoLeaf>; 40] = build_diamond_nodes::<40>(true);
+    let nodes_63_and: [GateNode<TwoLeaf>; 63] = build_diamond_nodes::<63>(false);
+    let nodes_63_alt: [GateNode<TwoLeaf>; 63] = build_diamond_nodes::<63>(true);
+
+    let gate_40_and: ConstGate<TwoLeaf, 40> = Gate::from_nodes(nodes_40_and)?;
+    let gate_40_alt: ConstGate<TwoLeaf, 40> = Gate::from_nodes(nodes_40_alt)?;
+    let gate_63_and: ConstGate<TwoLeaf, 63> = Gate::from_nodes(nodes_63_and)?;
+    let gate_63_alt: ConstGate<TwoLeaf, 63> = Gate::from_nodes(nodes_63_alt)?;
+
+    assert_eq!(gate_40_and.depth(), 40);
+    assert_eq!(gate_40_alt.depth(), 40);
+    assert_eq!(gate_63_and.depth(), 63);
+    assert_eq!(gate_63_alt.depth(), 63);
+    assert!(!gate_40_and.evaluate(|_leaf: &TwoLeaf| false)?);
+    assert!(!gate_63_and.evaluate(|_leaf: &TwoLeaf| false)?);
+
+    let rules_63: [PolicyRule<u8>; 1] = [PolicyRule::new(NodeIndex::new(62), 1_u8)];
+    let policy_63: PolicyRef<'_, TwoLeaf, u8> = Policy::from_parts(
+        nodes_63_alt.as_slice(),
+        rules_63.as_slice(),
+        0_u8,
+        ValidationLimits::DEFAULT,
+    )?;
+    assert_eq!(policy_63.max_depth(), 63);
+    Ok(())
+}
+
+#[test]
+fn empty_rules_policy_validates_topology_and_node_limit() -> Result<(), GateError> {
+    let empty_rules: [PolicyRule<u8>; 0] = [];
+    let self_cycle: [GateNode<TwoLeaf>; 1] = [GateNode::Not(NodeIndex::new(0))];
+    assert_eq!(
+        Policy::from_parts(
+            self_cycle.as_slice(),
+            empty_rules.as_slice(),
+            9_u8,
+            ValidationLimits::DEFAULT,
+        ),
+        Err(GateError::InvalidChildIndex { node_index: 0, child_index: 0 })
+    );
+
+    let forward_ref: [GateNode<TwoLeaf>; 2] = [GateNode::Not(NodeIndex::new(1)), GateNode::True];
+    assert_eq!(
+        Policy::from_parts(
+            forward_ref.as_slice(),
+            empty_rules.as_slice(),
+            9_u8,
+            ValidationLimits::DEFAULT,
+        ),
+        Err(GateError::InvalidChildIndex { node_index: 0, child_index: 1 })
+    );
+
+    let two_nodes: [GateNode<TwoLeaf>; 2] = [GateNode::True, GateNode::False];
+    assert_eq!(
+        Policy::from_parts(
+            two_nodes.as_slice(),
+            empty_rules.as_slice(),
+            9_u8,
+            ValidationLimits::new(64, 1),
+        ),
+        Err(GateError::NodeLimitExceeded { count: 2, max_nodes: 1 })
+    );
+
+    let single_node: [GateNode<TwoLeaf>; 1] = [GateNode::True];
+    let valid_empty: PolicyRef<'_, TwoLeaf, u8> = Policy::from_parts(
+        single_node.as_slice(),
+        empty_rules.as_slice(),
+        9_u8,
+        ValidationLimits::DEFAULT,
+    )?;
+    assert_eq!(valid_empty.max_depth(), 0);
+    assert_eq!(valid_empty.select_first(|_leaf: &TwoLeaf| true), Ok(&9_u8));
+    Ok(())
+}
+
+#[test]
+fn policy_from_parts_enforces_max_rules_limit() -> Result<(), GateError> {
+    let nodes: [GateNode<TwoLeaf>; 2] = [
+        GateNode::Leaf(TwoLeaf::Left),
+        GateNode::Leaf(TwoLeaf::Right),
+    ];
+    let three_rules: [PolicyRule<u8>; 3] = [
+        PolicyRule::new(NodeIndex::new(0), 1_u8),
+        PolicyRule::new(NodeIndex::new(1), 2_u8),
+        PolicyRule::new(NodeIndex::new(0), 3_u8),
+    ];
+    let limits_two: ValidationLimits = ValidationLimits::DEFAULT.with_max_rules(2);
+    assert_eq!(
+        Policy::from_parts(nodes.as_slice(), three_rules.as_slice(), 99_u8, limits_two),
+        Err(GateError::RuleLimitExceeded { count: 3, max_rules: 2 })
+    );
+
+    let limits_zero: ValidationLimits = ValidationLimits::DEFAULT.with_max_rules(0);
+    let one_rule: [PolicyRule<u8>; 1] = [PolicyRule::new(NodeIndex::new(0), 1_u8)];
+    assert_eq!(
+        Policy::from_parts(nodes.as_slice(), one_rule.as_slice(), 99_u8, limits_zero),
+        Err(GateError::RuleLimitExceeded { count: 1, max_rules: 0 })
+    );
+
+    let two_rules: [PolicyRule<u8>; 2] = [
+        PolicyRule::new(NodeIndex::new(0), 1_u8),
+        PolicyRule::new(NodeIndex::new(1), 2_u8),
+    ];
+    let valid_policy: PolicyRef<'_, TwoLeaf, u8> =
+        Policy::from_parts(nodes.as_slice(), two_rules.as_slice(), 99_u8, limits_two)?;
+    assert_eq!(valid_policy.rules().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn policy_copy_as_ref_and_scratch_selection() -> Result<(), GateError> {
+    let nodes: [GateNode<TwoLeaf>; 3] = [
+        GateNode::Leaf(TwoLeaf::Left),
+        GateNode::Not(NodeIndex::new(0)),
+        GateNode::Not(NodeIndex::new(1)),
+    ];
+    let rules: [PolicyRule<u8>; 1] = [PolicyRule::new(NodeIndex::new(2), 42_u8)];
+    let const_policy: ConstPolicy<TwoLeaf, u8, 3, 1> =
+        Policy::from_parts(nodes, rules, 99_u8, ValidationLimits::DEFAULT)?;
+    assert_copy_value(const_policy);
+
+    let borrowed: PolicyRef<'_, TwoLeaf, u8> = const_policy.as_ref_policy();
+    assert_copy_value(borrowed);
+    assert_eq!(borrowed.nodes(), const_policy.nodes());
+    assert_eq!(borrowed.rules(), const_policy.rules());
+    assert_eq!(borrowed.fallback(), const_policy.fallback());
+    assert_eq!(borrowed.max_depth(), 3);
+
+    let mut small_scratch: [EvalFrame; 2] = [EvalFrame::EMPTY; 2];
+    assert_eq!(
+        borrowed.select_first_with_scratch(&mut small_scratch, |_leaf: &TwoLeaf| true),
+        Err(GateError::StackCapacityExceeded { required_depth: 3, capacity: 2 })
+    );
+
+    let mut exact_scratch: [EvalFrame; 3] = [EvalFrame::EMPTY; 3];
+    assert_eq!(
+        borrowed.select_first_with_scratch(&mut exact_scratch, |_leaf: &TwoLeaf| true),
+        Ok(&42_u8)
+    );
+    assert_eq!(
+        const_policy.select_first_with_scratch(&mut exact_scratch, |_leaf: &TwoLeaf| false),
+        Ok(&99_u8)
+    );
+    Ok(())
+}
+
+#[test]
+fn policy_try_select_first_propagates_and_short_circuits_errors() -> Result<(), GateError> {
+    let nodes: [GateNode<TwoLeaf>; 4] = [
+        GateNode::Leaf(TwoLeaf::Left),
+        GateNode::Leaf(TwoLeaf::Right),
+        GateNode::And(NodeIndex::new(0), NodeIndex::new(1)),
+        GateNode::Not(NodeIndex::new(0)),
+    ];
+    let rules: [PolicyRule<u8>; 2] = [
+        PolicyRule::new(NodeIndex::new(2), 10_u8),
+        PolicyRule::new(NodeIndex::new(3), 20_u8),
+    ];
+    let policy: PolicyRef<'_, TwoLeaf, u8> = Policy::from_parts(
+        nodes.as_slice(),
+        rules.as_slice(),
+        99_u8,
+        ValidationLimits::DEFAULT,
+    )?;
+
+    let propagated: Result<Result<&u8, GateError>, LeafEvalError> =
+        policy.try_select_first(|leaf: &TwoLeaf| match leaf {
+            TwoLeaf::Left => Err(LeafEvalError::LeftFailed),
+            TwoLeaf::Right => Ok(true),
+        });
+    assert_eq!(propagated, Err(LeafEvalError::LeftFailed));
+
+    let skipped_right: Result<Result<&u8, GateError>, LeafEvalError> =
+        policy.try_select_first(|leaf: &TwoLeaf| match leaf {
+            TwoLeaf::Left => Ok(false),
+            TwoLeaf::Right => Err(LeafEvalError::RightFailed),
+        });
+    assert_eq!(skipped_right, Ok(Ok(&20_u8)));
+
+    let early_match: Result<Result<&u8, GateError>, LeafEvalError> =
+        policy.try_select_first(|leaf: &TwoLeaf| match leaf {
+            TwoLeaf::Left | TwoLeaf::Right => Ok(true),
+        });
+    assert_eq!(early_match, Ok(Ok(&10_u8)));
+    Ok(())
+}
+
 #[cfg(feature = "alloc")]
 mod alloc_tests {
     use super::{
         ALL_BINARY_OPERATORS, BinaryOpKind, Cell, EvalFrame, GateBuilder, GateError,
-        HARD_STACK_CAP, NodeIndex, OwnedGate, OwnedPolicy, PolicyBuilder, SelectionSource,
-        TWO_INPUT_ROWS, TraceEvent, TraceEventKind, TwoLeaf, ValidationLimits, VecTraceSink,
-        eval_two_leaf, expected_binary_value,
+        HARD_STACK_CAP, NodeIndex, OwnedGate, OwnedPolicy, Policy, PolicyBuilder, PolicyRule,
+        SelectionSource, TWO_INPUT_ROWS, TraceEvent, TraceEventKind, TwoLeaf, ValidationLimits,
+        VecTraceSink, build_diamond_nodes, eval_two_leaf, expected_binary_value,
     };
 
     /// Typed outcome used by `PolicyBuilder` and `Policy` integration tests.
@@ -853,6 +1064,86 @@ mod alloc_tests {
             },
         ];
         assert_eq!(policy_sink.events(), &expected_policy_trace);
+        Ok(())
+    }
+
+    #[test]
+    fn alloc_diamond_dag_40_and_63_validation() -> Result<(), GateError> {
+        let nodes_40: Vec<super::GateNode<TwoLeaf>> = build_diamond_nodes::<40>(false).to_vec();
+        let nodes_63_alt: Vec<super::GateNode<TwoLeaf>> = build_diamond_nodes::<63>(true).to_vec();
+
+        let owned_40: OwnedGate<TwoLeaf> = OwnedGate::from_nodes(nodes_40)?;
+        let owned_63: OwnedGate<TwoLeaf> = OwnedGate::from_nodes(nodes_63_alt.clone())?;
+        assert_eq!(owned_40.depth(), 40);
+        assert_eq!(owned_63.depth(), 63);
+        assert!(!owned_40.evaluate(|_leaf: &TwoLeaf| false)?);
+
+        let policy_rules: Vec<PolicyRule<PolicyOutcome>> = [PolicyRule::new(
+            NodeIndex::new(62),
+            PolicyOutcome::FirstMatch,
+        )]
+        .to_vec();
+        let owned_policy: OwnedPolicy<TwoLeaf, PolicyOutcome> = Policy::from_parts(
+            nodes_63_alt,
+            policy_rules,
+            PolicyOutcome::DefaultFallback,
+            ValidationLimits::DEFAULT,
+        )?;
+        assert_eq!(owned_policy.max_depth(), 63);
+        Ok(())
+    }
+
+    #[test]
+    fn alloc_deep_policy_select_first_with_scratch() -> Result<(), GateError> {
+        let mut builder: PolicyBuilder<TwoLeaf, PolicyOutcome> = PolicyBuilder::with_limits(
+            PolicyOutcome::DefaultFallback,
+            ValidationLimits::new(128, 256),
+        );
+        let mut current: NodeIndex = builder.gates_mut().leaf(TwoLeaf::Left)?;
+        for _step in 0_usize..69_usize {
+            current = builder.gates_mut().not(current)?;
+        }
+        builder.push_rule(current, PolicyOutcome::FirstMatch);
+        let deep_policy: OwnedPolicy<TwoLeaf, PolicyOutcome> = builder.build()?;
+        assert_eq!(deep_policy.max_depth(), 70);
+
+        let expected_err: GateError =
+            GateError::StackCapacityExceeded { required_depth: 70, capacity: 64 };
+        assert_eq!(
+            deep_policy.select_first(|_leaf: &TwoLeaf| false),
+            Err(expected_err)
+        );
+        assert_eq!(
+            deep_policy.try_select_first(|_leaf: &TwoLeaf| -> Result<bool, u8> { Ok(false) }),
+            Ok(Err(expected_err))
+        );
+
+        let mut large_scratch: [EvalFrame; 70] = [EvalFrame::EMPTY; 70];
+        assert_eq!(
+            deep_policy.select_first_with_scratch(&mut large_scratch, |_leaf: &TwoLeaf| false),
+            Ok(&PolicyOutcome::FirstMatch)
+        );
+        assert_eq!(
+            deep_policy.select_first_with_scratch(&mut large_scratch, |_leaf: &TwoLeaf| true),
+            Ok(&PolicyOutcome::DefaultFallback)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn alloc_policy_builder_enforces_max_rules_limit() -> Result<(), GateError> {
+        let mut builder: PolicyBuilder<TwoLeaf, PolicyOutcome> = PolicyBuilder::with_limits(
+            PolicyOutcome::DefaultFallback,
+            ValidationLimits::DEFAULT.with_max_rules(1),
+        );
+        let left: NodeIndex = builder.gates_mut().leaf(TwoLeaf::Left)?;
+        let right: NodeIndex = builder.gates_mut().leaf(TwoLeaf::Right)?;
+        builder.push_rule(left, PolicyOutcome::FirstMatch);
+        builder.push_rule(right, PolicyOutcome::SecondMatch);
+        assert_eq!(
+            builder.build(),
+            Err(GateError::RuleLimitExceeded { count: 2, max_rules: 1 })
+        );
         Ok(())
     }
 }

@@ -169,6 +169,42 @@ where
             sink,
         )
     }
+
+    /// Evaluates the gate iteratively with caller-owned `scratch` while emitting trace events to `sink`.
+    ///
+    /// # Parameters
+    ///
+    /// - `scratch`: caller-owned slice of [`EvalFrame`] with length `>= self.depth()`.
+    /// - `evaluate_leaf`: closure evaluating each visited symbolic leaf.
+    /// - `sink`: [`TraceSink`] receiving evaluated and short-circuited node events.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(bool)` matching [`Gate::evaluate_with_scratch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::StackCapacityExceeded`] when `scratch.len() < self.depth()`.
+    pub fn evaluate_trace_with_scratch<F, S>(
+        &self,
+        scratch: &mut [EvalFrame],
+        evaluate_leaf: F,
+        sink: &mut S,
+    ) -> Result<bool, GateError>
+    where
+        F: FnMut(&P) -> bool,
+        S: TraceSink,
+    {
+        let mut leaf_evaluator: F = evaluate_leaf;
+        eval_nodes_traced(
+            self.nodes(),
+            self.root(),
+            self.depth(),
+            scratch,
+            &mut leaf_evaluator,
+            sink,
+        )
+    }
 }
 
 impl<P, O, NodeStorage, RuleStorage> Policy<P, O, NodeStorage, RuleStorage>
@@ -199,21 +235,44 @@ where
         F: FnMut(&P) -> bool,
         S: TraceSink,
     {
+        let mut scratch: [EvalFrame; HARD_STACK_CAP] = [EvalFrame::EMPTY; HARD_STACK_CAP];
+        self.select_first_trace_with_scratch(&mut scratch, evaluate_leaf, sink)
+    }
+
+    /// Selects the first matching rule or fallback with caller-owned `scratch` while emitting trace events to `sink`.
+    ///
+    /// # Parameters
+    ///
+    /// - `scratch`: caller-owned slice of [`EvalFrame`] with length `>= self.max_depth()`.
+    /// - `evaluate_leaf`: closure evaluating each visited symbolic leaf.
+    /// - `sink`: [`TraceSink`] receiving node events for every evaluated rule up to match.
+    ///
+    /// # Returns
+    ///
+    /// `Ok((&O, SelectionSource))` naming the winning rule index or `Fallback`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError::StackCapacityExceeded`] when `scratch.len() < self.max_depth()`.
+    pub fn select_first_trace_with_scratch<F, S>(
+        &self,
+        scratch: &mut [EvalFrame],
+        evaluate_leaf: F,
+        sink: &mut S,
+    ) -> Result<(&O, SelectionSource), GateError>
+    where
+        F: FnMut(&P) -> bool,
+        S: TraceSink,
+    {
         let max_depth: u16 = self.max_depth();
-        let max_depth_len: usize = usize::from(max_depth);
-        if max_depth_len > HARD_STACK_CAP {
-            let capacity: u16 = u16::try_from(HARD_STACK_CAP).unwrap_or(u16::MAX);
-            return Err(GateError::StackCapacityExceeded { required_depth: max_depth, capacity });
-        }
         let nodes: &[GateNode<P>] = self.nodes();
         let mut leaf_evaluator: F = evaluate_leaf;
-        let mut scratch: [EvalFrame; HARD_STACK_CAP] = [EvalFrame::EMPTY; HARD_STACK_CAP];
         for (rule_index, rule) in self.rules().iter().enumerate() {
             let matched: bool = eval_nodes_traced(
                 nodes,
                 rule.gate_root,
                 max_depth,
-                &mut scratch,
+                scratch,
                 &mut leaf_evaluator,
                 sink,
             )?;
@@ -438,7 +497,7 @@ where
             return Ok(child_value);
         };
         let Some(frame_ref): Option<&EvalFrame> = scratch.get(top_index) else {
-            return Err(GateError::EmptyArena);
+            return Err(GateError::InternalInvariant);
         };
         let frame: EvalFrame = *frame_ref;
         let Some(node): Option<&GateNode<P>> = resolve_node(nodes, frame.node_index) else {
@@ -463,7 +522,7 @@ where
                     });
                 }
                 let Some(top_slot): Option<&mut EvalFrame> = scratch.get_mut(top_index) else {
-                    return Err(GateError::EmptyArena);
+                    return Err(GateError::InternalInvariant);
                 };
                 top_slot.stage = next_stage;
                 push_frame(scratch, stack_depth, required_depth, child_index)?;

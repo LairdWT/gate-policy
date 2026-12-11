@@ -1,6 +1,6 @@
 [package]
 name = "gate-policy"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
@@ -24,6 +24,11 @@ serde = { version = "1.0.228", default-features = false, optional = true }
 [dev-dependencies]
 serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "=1.0.149" }
+
+[[bench]]
+name = "retry_policy_256"
+harness = false
+required-features = ["alloc", "codegen"]
 
 [lints.rust]
 warnings = { level = "deny", priority = -1 }

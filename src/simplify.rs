@@ -660,6 +660,7 @@ fn simplify_gate_slice<P: Clone, PushFn>(
     nodes: &[GateNode<P>],
     root: NodeIndex,
     complement_mode: ComplementMode,
+    limits: ValidationLimits,
     push_node: &mut PushFn,
 ) -> Result<OwnedGate<P>, GateError>
 where
@@ -682,7 +683,7 @@ where
     let Some(new_root): Option<&NodeIndex> = compacted_roots.first() else {
         return Err(GateError::EmptyArena);
     };
-    OwnedGate::from_parts(compacted, *new_root, ValidationLimits::DEFAULT)
+    OwnedGate::from_parts(compacted, *new_root, limits)
 }
 
 /// Lowers one binary operator into `{Not, And, Or, Xor}`.
@@ -768,6 +769,48 @@ fn classify_rule_root<P>(node: &GateNode<P>) -> RuleRootKind {
     }
 }
 
+/// Simplifies a policy's shared arena and rules, pruning constant/shadowed rules and compacting under `limits`.
+fn simplify_policy_parts<P: Clone, O: Clone, PushFn>(
+    nodes: &[GateNode<P>],
+    rules: &[PolicyRule<O>],
+    fallback: &O,
+    limits: ValidationLimits,
+    complement_mode: ComplementMode,
+    push_node: &mut PushFn,
+) -> Result<OwnedPolicy<P, O>, GateError>
+where
+    PushFn: FnMut(&mut Vec<GateNode<P>>, GateNode<P>) -> Result<NodeIndex, GateError>,
+{
+    if rules.is_empty() {
+        return OwnedPolicy::from_parts(Vec::new(), Vec::new(), fallback.clone(), limits);
+    }
+    let (out_nodes, remapped): (Vec<GateNode<P>>, Vec<NodeIndex>) =
+        simplify_nodes_slice(nodes, complement_mode, push_node)?;
+    let total_nodes: u32 = node_count_u32(nodes.len())?;
+    let mut kept_outcomes: Vec<O> = Vec::with_capacity(rules.len());
+    let mut kept_roots: Vec<NodeIndex> = Vec::with_capacity(rules.len());
+    for rule in rules {
+        let simplified_root: NodeIndex = get_remapped_root(&remapped, rule.gate_root, total_nodes)?;
+        let root_node: &GateNode<P> = get_node(&out_nodes, simplified_root)?;
+        let root_kind: RuleRootKind = classify_rule_root(root_node);
+        if root_kind == RuleRootKind::AlwaysFalse {
+            continue;
+        }
+        kept_roots.push(simplified_root);
+        kept_outcomes.push(rule.outcome.clone());
+        if root_kind == RuleRootKind::AlwaysTrue {
+            break;
+        }
+    }
+    let (compacted_nodes, compacted_roots): (Vec<GateNode<P>>, Vec<NodeIndex>) =
+        compact_reachable(&out_nodes, &kept_roots)?;
+    let mut kept_rules: Vec<PolicyRule<O>> = Vec::with_capacity(kept_outcomes.len());
+    for (new_root, outcome) in compacted_roots.into_iter().zip(kept_outcomes) {
+        kept_rules.push(PolicyRule::new(new_root, outcome));
+    }
+    OwnedPolicy::from_parts(compacted_nodes, kept_rules, fallback.clone(), limits)
+}
+
 impl<P, Storage> Gate<P, Storage>
 where
     P: Clone,
@@ -786,10 +829,31 @@ where
     ///
     /// Returns [`GateError`] if validation limits are exceeded.
     pub fn simplify(&self) -> Result<OwnedGate<P>, GateError> {
+        self.simplify_with_limits(ValidationLimits::DEFAULT)
+    }
+
+    /// Simplifies the gate iteratively under explicit `limits` while preserving all 11 boolean operators.
+    ///
+    /// # Parameters
+    ///
+    /// - `limits`: structural depth and node-count limits validated on the compacted output gate.
+    ///
+    /// # Returns
+    ///
+    /// A newly compacted, validated [`OwnedGate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if `limits` are exceeded.
+    pub fn simplify_with_limits(
+        &self,
+        limits: ValidationLimits,
+    ) -> Result<OwnedGate<P>, GateError> {
         simplify_gate_slice(
             self.nodes.as_ref(),
             self.root,
             ComplementMode::Skip,
+            limits,
             &mut push_node_plain,
         )
     }
@@ -804,6 +868,26 @@ where
     ///
     /// Returns [`GateError`] if validation limits are exceeded.
     pub fn normalize(&self) -> Result<OwnedGate<P>, GateError> {
+        self.normalize_with_limits(ValidationLimits::DEFAULT)
+    }
+
+    /// Lowers derived operators into `{True, False, Leaf, Not, And, Or, Xor}` and simplifies under explicit `limits`.
+    ///
+    /// # Parameters
+    ///
+    /// - `limits`: structural depth and node-count limits validated on the compacted output gate.
+    ///
+    /// # Returns
+    ///
+    /// A newly compacted canonical [`OwnedGate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if `limits` are exceeded.
+    pub fn normalize_with_limits(
+        &self,
+        limits: ValidationLimits,
+    ) -> Result<OwnedGate<P>, GateError> {
         let nodes: &[GateNode<P>] = self.nodes.as_ref();
         if nodes.is_empty() {
             return Err(GateError::EmptyArena);
@@ -830,6 +914,7 @@ where
             &lowered_nodes,
             lowered_root,
             ComplementMode::Skip,
+            limits,
             &mut push_node_plain,
         )
     }
@@ -853,10 +938,31 @@ where
     ///
     /// Returns [`GateError`] if validation limits are exceeded.
     pub fn simplify_eq(&self) -> Result<OwnedGate<P>, GateError> {
+        self.simplify_eq_with_limits(ValidationLimits::DEFAULT)
+    }
+
+    /// Simplifies the gate with structural DAG deduplication and complement laws under explicit `limits`.
+    ///
+    /// # Parameters
+    ///
+    /// - `limits`: structural depth and node-count limits validated on the compacted output gate.
+    ///
+    /// # Returns
+    ///
+    /// A newly compacted, deduplicated [`OwnedGate`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if `limits` are exceeded.
+    pub fn simplify_eq_with_limits(
+        &self,
+        limits: ValidationLimits,
+    ) -> Result<OwnedGate<P>, GateError> {
         simplify_gate_slice(
             self.nodes.as_ref(),
             self.root,
             ComplementMode::Apply,
+            limits,
             &mut push_node_eq,
         )
     }
@@ -883,33 +989,45 @@ where
     ///
     /// Returns [`GateError`] if `limits` are exceeded.
     pub fn simplify(&self, limits: ValidationLimits) -> Result<OwnedPolicy<P, O>, GateError> {
-        let nodes: &[GateNode<P>] = self.nodes.as_ref();
-        let rules: &[PolicyRule<O>] = self.rules.as_ref();
-        let (out_nodes, remapped): (Vec<GateNode<P>>, Vec<NodeIndex>) =
-            simplify_nodes_slice(nodes, ComplementMode::Skip, &mut push_node_plain)?;
-        let total_nodes: u32 = node_count_u32(nodes.len())?;
-        let mut kept_entries: Vec<(NodeIndex, O)> = Vec::with_capacity(rules.len());
-        let mut kept_roots: Vec<NodeIndex> = Vec::with_capacity(rules.len());
-        for rule in rules {
-            let simplified_root: NodeIndex =
-                get_remapped_root(&remapped, rule.gate_root, total_nodes)?;
-            let root_node: &GateNode<P> = get_node(&out_nodes, simplified_root)?;
-            let root_kind: RuleRootKind = classify_rule_root(root_node);
-            if root_kind == RuleRootKind::AlwaysFalse {
-                continue;
-            }
-            kept_roots.push(simplified_root);
-            kept_entries.push((simplified_root, rule.outcome.clone()));
-            if root_kind == RuleRootKind::AlwaysTrue {
-                break;
-            }
-        }
-        let (compacted_nodes, compacted_roots): (Vec<GateNode<P>>, Vec<NodeIndex>) =
-            compact_reachable(&out_nodes, &kept_roots)?;
-        let mut kept_rules: Vec<PolicyRule<O>> = Vec::with_capacity(kept_entries.len());
-        for (new_root, (_, outcome)) in compacted_roots.into_iter().zip(kept_entries) {
-            kept_rules.push(PolicyRule::new(new_root, outcome));
-        }
-        OwnedPolicy::from_parts(compacted_nodes, kept_rules, self.fallback.clone(), limits)
+        simplify_policy_parts(
+            self.nodes.as_ref(),
+            self.rules.as_ref(),
+            &self.fallback,
+            limits,
+            ComplementMode::Skip,
+            &mut push_node_plain,
+        )
+    }
+}
+
+impl<P, O, NodeStorage, RuleStorage> Policy<P, O, NodeStorage, RuleStorage>
+where
+    P: Clone + Eq,
+    O: Clone,
+    NodeStorage: AsRef<[GateNode<P>]>,
+    RuleStorage: AsRef<[PolicyRule<O>]>,
+{
+    /// Simplifies every rule gate with DAG deduplication and complement laws (`P: Eq`), pruning constant/shadowed rules.
+    ///
+    /// # Parameters
+    ///
+    /// - `limits`: structural limits applied to the compacted output policy.
+    ///
+    /// # Returns
+    ///
+    /// A newly compacted, deduplicated [`OwnedPolicy`] preserving exact `select_first` semantics.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if `limits` are exceeded.
+    pub fn simplify_eq(&self, limits: ValidationLimits) -> Result<OwnedPolicy<P, O>, GateError> {
+        simplify_policy_parts(
+            self.nodes.as_ref(),
+            self.rules.as_ref(),
+            &self.fallback,
+            limits,
+            ComplementMode::Apply,
+            &mut push_node_eq,
+        )
     }
 }

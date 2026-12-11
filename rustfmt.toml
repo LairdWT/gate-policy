@@ -8,4 +8,4 @@ newline_style = "Unix"
 use_small_heuristics = "Default"
 single_line_let_else_max_width = 0
 single_line_if_else_max_width = 0
-struct_lit_width = 100
+struct_lit_width = 80
