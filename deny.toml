@@ -1,0 +1,33 @@
+# cargo-deny 0.19.8 policy aligned with AEP plugins/rust/templates/deny.toml.
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+ignore = []
+unused-ignored-advisory = "deny"
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.8
+exceptions = []
+
+[licenses.private]
+ignore = false
+
+[bans]
+wildcards = "deny"
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

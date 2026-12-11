@@ -1,0 +1,11 @@
+# Rust 1.95.0 stable K&R layout; aligned with AEP plugins/rust/templates/rustfmt.toml.
+edition = "2024"
+style_edition = "2024"
+max_width = 100
+hard_tabs = false
+tab_spaces = 4
+newline_style = "Unix"
+use_small_heuristics = "Default"
+single_line_let_else_max_width = 0
+single_line_if_else_max_width = 0
+struct_lit_width = 100

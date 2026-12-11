@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "policyVersion": 2,
+  "deviations": [
+    {
+      "rule": "lang-style/N-1",
+      "reason": "Standalone public crates.io library uses idiomatic Rust PascalCase type names without E/F/I prefixes (owner decision D7, 2026-12-11).",
+      "authority": "CODE.md#public-cratesio-naming-deviation-d7"
+    }
+  ],
+  "profiles": [
+    {
+      "language": "rust",
+      "paths": ["**/*.rs"],
+      "native": [
+        {
+          "name": "pinned-cargo-check",
+          "provides": ["types"],
+          "program": { "toolchain": "cargo", "binary": "cargo" },
+          "args": ["check", "--all-targets", "--locked", "--offline"],
+          "cwd": ".",
+          "scope": "project",
+          "timeoutSeconds": 600,
+          "findingExitCodes": [101],
+          "env": { "CARGO_BUILD_JOBS": "1" },
+          "busyPatterns": ["Blocking waiting for file lock"]
+        },
+        {
+          "name": "pinned-cargo-format",
+          "provides": ["format"],
+          "program": { "toolchain": "cargo", "binary": "cargo" },
+          "args": ["fmt", "--all", "--", "--check", "--config-path", "<root>/rustfmt.toml"],
+          "cwd": ".",
+          "scope": "project",
+          "timeoutSeconds": 600,
+          "findingExitCodes": [1],
+          "busyPatterns": ["Blocking waiting for file lock"]
+        }
+      ]
+    },
+    { "language": "toml", "paths": ["**/*.toml"], "native": [] },
+    { "language": "json", "paths": ["**/*.json"], "native": [] },
+    { "language": "markdown", "paths": ["**/*.md"], "native": [] }
+  ],
+  "contextFiles": ["rust-toolchain.toml", "rustfmt.toml", "clippy.toml", "Cargo.toml", "deny.toml"],
+  "classifications": [
+    {
+      "paths": [".gitignore", "LICENSE-MIT", "LICENSE-APACHE"],
+      "kind": "non-code",
+      "reason": "Repository ignore patterns and license texts have no supported language grammar.",
+      "authority": "CODE.md"
+    }
+  ]
+}

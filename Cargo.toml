@@ -1,0 +1,126 @@
+[package]
+name = "gate-policy"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95.0"
+license = "MIT OR Apache-2.0"
+description = "Composable no_std boolean gate arenas and deterministic typed selection policies."
+readme = "README.md"
+repository = "https://github.com/LairdWT/gate-policy"
+homepage = "https://github.com/LairdWT/gate-policy"
+documentation = "https://docs.rs/gate-policy"
+keywords = ["boolean", "gate", "policy", "rules", "no-std"]
+categories = ["algorithms", "data-structures", "no-std"]
+
+[features]
+default = ["alloc"]
+alloc = ["serde?/alloc"]
+serde = ["dep:serde"]
+codegen = ["alloc"]
+
+[dependencies]
+serde = { version = "=1.0.228", default-features = false, optional = true }
+
+[dev-dependencies]
+serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }
+serde_json = { version = "=1.0.149" }
+
+[lints.rust]
+warnings = { level = "deny", priority = -1 }
+unused = { level = "deny", priority = -1 }
+future_incompatible = { level = "deny", priority = -1 }
+rust_2024_compatibility = { level = "deny", priority = -1 }
+rust_2018_idioms = { level = "deny", priority = -1 }
+nonstandard_style = { level = "deny", priority = -1 }
+
+absolute_paths_not_starting_with_crate = "deny"
+ambiguous_negative_literals = "deny"
+deprecated_in_future = "deny"
+elided_lifetimes_in_paths = "deny"
+explicit_outlives_requirements = "deny"
+let_underscore_drop = "deny"
+macro_use_extern_crate = "deny"
+meta_variable_misuse = "deny"
+missing_copy_implementations = "deny"
+missing_debug_implementations = "deny"
+missing_docs = "deny"
+non_ascii_idents = "deny"
+redundant_imports = "deny"
+redundant_lifetimes = "deny"
+single_use_lifetimes = "deny"
+trivial_casts = "deny"
+trivial_numeric_casts = "deny"
+unfulfilled_lint_expectations = "deny"
+unit_bindings = "deny"
+unnameable_types = "deny"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unstable_features = "deny"
+unused_crate_dependencies = "deny"
+unused_extern_crates = "deny"
+unused_import_braces = "deny"
+unused_lifetimes = "deny"
+unused_macro_rules = "deny"
+unused_must_use = "deny"
+unused_qualifications = "deny"
+unused_results = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+
+# Strict no_std layering denies (stricter than AEP std consumer default).
+std_instead_of_core = "deny"
+std_instead_of_alloc = "deny"
+alloc_instead_of_core = "deny"
+
+# Explicit safety and control-flow denies per AEP plugins/rust/CONVENTIONS.md.
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+arithmetic_side_effects = "deny"
+as_conversions = "deny"
+assertions_on_result_states = "deny"
+await_holding_lock = "deny"
+clone_on_ref_ptr = "deny"
+dbg_macro = "deny"
+else_if_without_else = "deny"
+exit = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+infinite_loop = "deny"
+let_underscore_must_use = "deny"
+mem_forget = "deny"
+nonminimal_bool = "deny"
+overly_complex_bool_expr = "deny"
+panic = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+redundant_else = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+zombie_processes = "deny"
+
+# Sanctioned AEP overrides per plugins/rust/CONVENTIONS.md.
+cargo_common_metadata = "allow"
+doc_markdown = "allow"
+if_not_else = "allow"
+missing_const_for_fn = "allow"
+module_name_repetitions = "allow"
+multiple_crate_versions = "allow"
+must_use_candidate = "allow"
+option_if_let_else = "allow"
+redundant_pub_crate = "allow"
+return_self_not_must_use = "allow"
+similar_names = "allow"
+single_match_else = "allow"
+use_self = "allow"
+
+[lints.rustdoc]
+broken_intra_doc_links = "deny"
+bare_urls = "deny"
+invalid_codeblock_attributes = "deny"

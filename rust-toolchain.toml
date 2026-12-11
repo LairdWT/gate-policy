@@ -1,0 +1,6 @@
+# Stable MSRV matching COSMOS (1.95.0); edition 2024.
+[toolchain]
+channel = "1.95.0"
+components = ["clippy", "rustfmt"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

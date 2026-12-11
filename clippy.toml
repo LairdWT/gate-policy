@@ -1,0 +1,39 @@
+# Clippy configuration aligned with AEP plugins/rust/templates/clippy.toml at MSRV 1.95.0.
+msrv = "1.95.0"
+too-many-lines-threshold = 60
+allow-indexing-slicing-in-tests = true
+disallowed-methods = [
+    "std::sync::PoisonError::into_inner",
+    "std::sync::PoisonError::get_ref",
+    "std::sync::PoisonError::get_mut",
+    "std::sync::Mutex::clear_poison",
+    "std::sync::RwLock::clear_poison",
+]
+avoid-breaking-exported-api = false
+allowed-idents-below-min-chars = []
+allow-renamed-params-for = [
+    "core::convert::From",
+    "core::convert::TryFrom",
+    "core::fmt::Binary",
+    "core::fmt::Debug",
+    "core::fmt::Display",
+    "core::fmt::LowerExp",
+    "core::fmt::LowerHex",
+    "core::fmt::Octal",
+    "core::fmt::Pointer",
+    "core::fmt::UpperExp",
+    "core::fmt::UpperHex",
+    "core::fmt::Write",
+    "core::str::FromStr",
+]
+single-char-binding-names-threshold = 0
+warn-on-all-wildcard-imports = true
+allow-dbg-in-tests = false
+allow-expect-in-consts = false
+allow-expect-in-tests = false
+allow-large-stack-frames-in-tests = false
+allow-panic-in-tests = false
+allow-print-in-tests = false
+allow-unwrap-in-consts = false
+allow-unwrap-in-tests = false
+allow-useless-vec-in-tests = false
