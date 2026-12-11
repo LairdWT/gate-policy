@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-11
+
+### Fixed
+
+- Relaxed optional `serde` dependency from exact pin `"=1.0.228"` to semver range `"1.0.228"` so downstream consumers pinned to `1.0.228`, `1.0.229`, or newer `1.0.x` releases unify without Cargo version conflicts.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added
