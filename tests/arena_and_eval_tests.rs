@@ -2,17 +2,15 @@
 
 use core::cell::Cell;
 
-#[cfg(feature = "alloc")]
-use gate_policy::arena::OwnedGate;
-#[cfg(feature = "alloc")]
-use gate_policy::policy::OwnedPolicy;
 use gate_policy::{
     ConstGate, ConstPolicy, EvalFrame, Gate, GateError, GateNode, GateRef, NodeIndex, Policy,
     PolicyRef, PolicyRule, SelectionSource, SliceTraceSink, TraceEvent, TraceEventKind,
     ValidationLimits,
 };
 #[cfg(feature = "alloc")]
-use gate_policy::{GateBuilder, HARD_STACK_CAP, PolicyBuilder, VecTraceSink};
+use gate_policy::{
+    GateBuilder, HARD_STACK_CAP, OwnedGate, OwnedPolicy, PolicyBuilder, VecTraceSink,
+};
 use serde as _;
 use serde_json as _;
 
@@ -358,13 +356,7 @@ fn slice_trace_sink_records_and_counts_overflow() -> Result<(), GateError> {
         GateNode::Leaf(TwoLeaf::Right),
         GateNode::And(NodeIndex::new(0), NodeIndex::new(1)),
     ])?;
-    let empty_event: TraceEvent = TraceEvent {
-        node_index: NodeIndex::new(0),
-        outcome: false,
-        kind: TraceEventKind::Evaluated,
-    };
-
-    let mut full_buffer: [TraceEvent; 4] = [empty_event; 4];
+    let mut full_buffer: [TraceEvent; 4] = [TraceEvent::EMPTY; 4];
     let mut full_sink: SliceTraceSink<'_> = SliceTraceSink::new(&mut full_buffer);
     let outcome: bool = gate.evaluate_trace(
         |leaf: &TwoLeaf| eval_two_leaf(*leaf, false, true),
@@ -373,20 +365,12 @@ fn slice_trace_sink_records_and_counts_overflow() -> Result<(), GateError> {
     assert!(!outcome);
     assert_eq!(full_sink.dropped(), 0);
     let expected_events: [TraceEvent; 2] = [
-        TraceEvent {
-            node_index: NodeIndex::new(0),
-            outcome: false,
-            kind: TraceEventKind::Evaluated,
-        },
-        TraceEvent {
-            node_index: NodeIndex::new(2),
-            outcome: false,
-            kind: TraceEventKind::ShortCircuited,
-        },
+        TraceEvent::new(NodeIndex::new(0), false, TraceEventKind::Evaluated),
+        TraceEvent::new(NodeIndex::new(2), false, TraceEventKind::ShortCircuited),
     ];
     assert_eq!(full_sink.events(), &expected_events);
 
-    let mut small_buffer: [TraceEvent; 1] = [empty_event; 1];
+    let mut small_buffer: [TraceEvent; 1] = [TraceEvent::EMPTY; 1];
     let mut small_sink: SliceTraceSink<'_> = SliceTraceSink::new(&mut small_buffer);
     let small_outcome: bool = gate.evaluate_trace(
         |leaf: &TwoLeaf| eval_two_leaf(*leaf, false, true),
@@ -422,28 +406,16 @@ fn slice_trace_sink_with_policy_select_first_trace() -> Result<(), GateError> {
         99,
         ValidationLimits::DEFAULT,
     )?;
-    let empty_event: TraceEvent = TraceEvent {
-        node_index: NodeIndex::new(0),
-        outcome: false,
-        kind: TraceEventKind::Evaluated,
-    };
-    let mut policy_buffer: [TraceEvent; 4] = [empty_event; 4];
+    let mut policy_buffer: [TraceEvent; 4] = [TraceEvent::EMPTY; 4];
     let mut policy_sink: SliceTraceSink<'_> = SliceTraceSink::new(&mut policy_buffer);
     let selected: (&u8, SelectionSource) = policy.select_first_trace(
         |leaf: &TwoLeaf| eval_two_leaf(*leaf, false, true),
         &mut policy_sink,
     )?;
-    let expected_events: [TraceEvent; 2] = [
-        TraceEvent {
-            node_index: NodeIndex::new(0),
-            outcome: false,
-            kind: TraceEventKind::Evaluated,
-        },
-        TraceEvent {
-            node_index: NodeIndex::new(2),
-            outcome: false,
-            kind: TraceEventKind::ShortCircuited,
-        },
+    let expected_events: [TraceEvent; 3] = [
+        TraceEvent::new(NodeIndex::new(0), false, TraceEventKind::Evaluated),
+        TraceEvent::new(NodeIndex::new(2), false, TraceEventKind::ShortCircuited),
+        TraceEvent::new(NodeIndex::new(2), false, TraceEventKind::RuleEvaluated),
     ];
     assert_eq!(selected, (&99, SelectionSource::Fallback));
     assert_eq!(policy_sink.events(), &expected_events);
@@ -972,21 +944,9 @@ mod alloc_tests {
         )?;
         assert!(xor_outcome);
         let expected_xor_trace: [TraceEvent; 3] = [
-            TraceEvent {
-                node_index: NodeIndex::new(0),
-                outcome: false,
-                kind: TraceEventKind::Evaluated,
-            },
-            TraceEvent {
-                node_index: NodeIndex::new(1),
-                outcome: true,
-                kind: TraceEventKind::Evaluated,
-            },
-            TraceEvent {
-                node_index: NodeIndex::new(2),
-                outcome: true,
-                kind: TraceEventKind::Evaluated,
-            },
+            TraceEvent::new(NodeIndex::new(0), false, TraceEventKind::Evaluated),
+            TraceEvent::new(NodeIndex::new(1), true, TraceEventKind::Evaluated),
+            TraceEvent::new(NodeIndex::new(2), true, TraceEventKind::Evaluated),
         ];
         assert_eq!(xor_sink.events(), &expected_xor_trace);
         assert_eq!(xor_sink.into_events().len(), 3);
@@ -1003,16 +963,8 @@ mod alloc_tests {
         )?;
         assert!(implies_outcome);
         let expected_implies_trace: [TraceEvent; 2] = [
-            TraceEvent {
-                node_index: NodeIndex::new(0),
-                outcome: false,
-                kind: TraceEventKind::Evaluated,
-            },
-            TraceEvent {
-                node_index: NodeIndex::new(2),
-                outcome: true,
-                kind: TraceEventKind::ShortCircuited,
-            },
+            TraceEvent::new(NodeIndex::new(0), false, TraceEventKind::Evaluated),
+            TraceEvent::new(NodeIndex::new(2), true, TraceEventKind::ShortCircuited),
         ];
         assert_eq!(implies_sink.events(), &expected_implies_trace);
         Ok(())
@@ -1041,27 +993,13 @@ mod alloc_tests {
             selection,
             (&PolicyOutcome::SecondMatch, SelectionSource::Rule(1))
         );
-        let expected_policy_trace: [TraceEvent; 4] = [
-            TraceEvent {
-                node_index: NodeIndex::new(0),
-                outcome: false,
-                kind: TraceEventKind::Evaluated,
-            },
-            TraceEvent {
-                node_index: NodeIndex::new(2),
-                outcome: false,
-                kind: TraceEventKind::ShortCircuited,
-            },
-            TraceEvent {
-                node_index: NodeIndex::new(1),
-                outcome: true,
-                kind: TraceEventKind::Evaluated,
-            },
-            TraceEvent {
-                node_index: NodeIndex::new(3),
-                outcome: true,
-                kind: TraceEventKind::ShortCircuited,
-            },
+        let expected_policy_trace: [TraceEvent; 6] = [
+            TraceEvent::new(NodeIndex::new(0), false, TraceEventKind::Evaluated),
+            TraceEvent::new(NodeIndex::new(2), false, TraceEventKind::ShortCircuited),
+            TraceEvent::new(NodeIndex::new(2), false, TraceEventKind::RuleEvaluated),
+            TraceEvent::new(NodeIndex::new(1), true, TraceEventKind::Evaluated),
+            TraceEvent::new(NodeIndex::new(3), true, TraceEventKind::ShortCircuited),
+            TraceEvent::new(NodeIndex::new(3), true, TraceEventKind::RuleEvaluated),
         ];
         assert_eq!(policy_sink.events(), &expected_policy_trace);
         Ok(())

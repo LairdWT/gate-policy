@@ -3,6 +3,8 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+#[cfg(not(feature = "alloc"))]
+use crate::models::NO_ALLOC_VALIDATION_CAP;
 use crate::models::{GateError, GateNode, NodeIndex, ValidationLimits};
 
 /// Borrowed slice-backed validated gate arena usable in `const` and `#![no_std]` code.
@@ -19,7 +21,7 @@ pub type OwnedGate<P> = Gate<P, Vec<GateNode<P>>>;
 ///
 /// Every child [`NodeIndex`] in `nodes` is strictly less than its parent's index,
 /// guaranteeing acyclicity and bounded iterative depth.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Gate<P, Storage> {
     /// Contiguous topological node storage.
     pub(crate) nodes: Storage,
@@ -31,7 +33,37 @@ pub struct Gate<P, Storage> {
     pub(crate) _leaf_marker: core::marker::PhantomData<P>,
 }
 
-impl<P: Copy, Storage: Copy> Copy for Gate<P, Storage> {}
+impl<P, Storage: Clone> Clone for Gate<P, Storage> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            root: self.root,
+            depth: self.depth,
+            _leaf_marker: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<P, Storage: Copy> Copy for Gate<P, Storage> {}
+
+impl<P, Storage: PartialEq> PartialEq for Gate<P, Storage> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes && self.root == other.root && self.depth == other.depth
+    }
+}
+
+impl<P, Storage: Eq> Eq for Gate<P, Storage> {}
+
+impl<P, Storage: core::hash::Hash> core::hash::Hash for Gate<P, Storage> {
+    #[inline]
+    fn hash<StateHasher: core::hash::Hasher>(&self, state: &mut StateHasher) {
+        self.nodes.hash(state);
+        self.root.hash(state);
+        self.depth.hash(state);
+    }
+}
 
 /// Validates topological child ordering and `max_nodes` for a slice, allowing empty arenas.
 ///
@@ -67,7 +99,26 @@ pub(crate) fn validate_topology_only<P>(
     Ok(node_count)
 }
 
-/// Validates a flat node slice against topological ordering, root bounds, and limits.
+/// Validates a flat node slice against topological ordering, root bounds, and [`ValidationLimits::DEFAULT`].
+///
+/// # Parameters
+///
+/// - `nodes`: contiguous slice of [`GateNode`] entries.
+/// - `root`: index of the root node within `nodes`.
+///
+/// # Returns
+///
+/// The validated tree depth from `root` when all invariants hold.
+///
+/// # Errors
+///
+/// Returns [`GateError`] when `nodes` is empty, exceeds [`ValidationLimits::DEFAULT`],
+/// has a non-preceding child index, or has an out-of-bounds `root`.
+pub fn validate_nodes<P>(nodes: &[GateNode<P>], root: NodeIndex) -> Result<u16, GateError> {
+    validate_nodes_with_limits(nodes, root, ValidationLimits::DEFAULT)
+}
+
+/// Validates a flat node slice against topological ordering, root bounds, and explicit `limits`.
 ///
 /// # Parameters
 ///
@@ -83,7 +134,7 @@ pub(crate) fn validate_topology_only<P>(
 ///
 /// Returns [`GateError`] when `nodes` is empty, exceeds `limits`, has a non-preceding
 /// child index, or has an out-of-bounds `root`.
-pub fn validate_nodes<P>(
+pub fn validate_nodes_with_limits<P>(
     nodes: &[GateNode<P>],
     root: NodeIndex,
     limits: ValidationLimits,
@@ -122,7 +173,7 @@ where
         root: NodeIndex,
         limits: ValidationLimits,
     ) -> Result<Self, GateError> {
-        let depth: u16 = validate_nodes(nodes.as_ref(), root, limits)?;
+        let depth: u16 = validate_nodes_with_limits(nodes.as_ref(), root, limits)?;
         Ok(Self { nodes, root, depth, _leaf_marker: core::marker::PhantomData })
     }
 
@@ -376,15 +427,7 @@ fn compute_depth_alloc<P>(
     Ok(root_depth)
 }
 
-/// Fixed bottom-up DP capacity (2 KiB on stack) used when `alloc` is disabled.
-#[cfg(not(feature = "alloc"))]
-const NO_ALLOC_DEPTH_CAP: usize = 1024;
-
-/// Fixed `u16` view of [`NO_ALLOC_DEPTH_CAP`] for error reporting without `as` casts.
-#[cfg(not(feature = "alloc"))]
-const NO_ALLOC_DEPTH_CAP_U16: u16 = 1024;
-
-/// Computes exact reachable depth bottom-up using a fixed `[u16; 1024]` scratch table.
+/// Computes exact reachable depth bottom-up using a fixed `NO_ALLOC_VALIDATION_CAP` scratch table.
 #[cfg(not(feature = "alloc"))]
 fn compute_depth_no_alloc<P>(
     nodes: &[GateNode<P>],
@@ -394,14 +437,12 @@ fn compute_depth_no_alloc<P>(
     let root_usize: usize =
         usize::try_from(root.get()).map_err(|_conversion_error| GateError::CountOverflow)?;
     let required_len: usize = root_usize.checked_add(1).ok_or(GateError::CountOverflow)?;
-    if required_len > NO_ALLOC_DEPTH_CAP {
-        let required_u16: u16 = u16::try_from(required_len).unwrap_or(u16::MAX);
-        return Err(GateError::StackCapacityExceeded {
-            required_depth: required_u16,
-            capacity: NO_ALLOC_DEPTH_CAP_U16,
-        });
+    if required_len > NO_ALLOC_VALIDATION_CAP {
+        let required_nodes: u32 = u32::try_from(required_len).unwrap_or(u32::MAX);
+        let capacity: u32 = u32::try_from(NO_ALLOC_VALIDATION_CAP).unwrap_or(u32::MAX);
+        return Err(GateError::ValidationTableCapacityExceeded { required_nodes, capacity });
     }
-    let mut depths: [u16; NO_ALLOC_DEPTH_CAP] = [0_u16; NO_ALLOC_DEPTH_CAP];
+    let mut depths: [u16; NO_ALLOC_VALIDATION_CAP] = [0_u16; NO_ALLOC_VALIDATION_CAP];
     let prefix: &[GateNode<P>] = nodes.get(..required_len).ok_or(GateError::CountOverflow)?;
     for (index, node) in prefix.iter().enumerate() {
         let node_depth: u16 = compute_single_node_depth(node, &depths)?;

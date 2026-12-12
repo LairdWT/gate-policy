@@ -481,7 +481,7 @@ fn policy_simplify_drops_false_rules_and_prunes_shadowed_rules() {
         return;
     };
     let Some(simplified): Option<OwnedPolicy<DomainLeaf, RuleOutcome>> =
-        expect_ok(policy.simplify(ValidationLimits::DEFAULT))
+        expect_ok(policy.simplify())
     else {
         return;
     };
@@ -670,7 +670,7 @@ fn policy_simplify_eq_deduplicates_and_applies_complement_laws() {
         return;
     };
     let Some(simplified): Option<OwnedPolicy<DomainLeaf, RuleOutcome>> =
-        expect_ok(policy.simplify_eq(ValidationLimits::DEFAULT))
+        expect_ok(policy.simplify_eq())
     else {
         return;
     };
@@ -1945,7 +1945,7 @@ mod codegen_tests {
                     GateNode::Leaf(CodegenLeaf::IsAdmin),
                     GateNode::Not(NodeIndex::new(0)),
                 ],
-                "!(ctx.is_admin)",
+                "!ctx.is_admin",
             ),
         ];
         for (nodes, expected_expr) in single_cases {
@@ -1963,15 +1963,15 @@ mod codegen_tests {
             (GateNode::Xor(left, right), "(ctx.is_admin ^ ctx.has_token)"),
             (
                 GateNode::Nand(left, right),
-                "(!(ctx.is_admin && ctx.has_token))",
+                "!(ctx.is_admin && ctx.has_token)",
             ),
             (
                 GateNode::Nor(left, right),
-                "(!(ctx.is_admin || ctx.has_token))",
+                "!(ctx.is_admin || ctx.has_token)",
             ),
             (
                 GateNode::Implies(left, right),
-                "(!(ctx.is_admin) || ctx.has_token)",
+                "(!ctx.is_admin || ctx.has_token)",
             ),
             (
                 GateNode::Xnor(left, right),
@@ -2028,7 +2028,7 @@ mod codegen_tests {
         )) else {
             return;
         };
-        let expected_fn: &str = "pub fn evaluate_access(ctx: &AuthContext) -> Decision {\n    if ctx.is_admin && ctx.has_token {\n        return Decision::Allow;\n    }\n    if !(ctx.is_admin) || ctx.has_token {\n        return Decision::Audit;\n    }\n    Decision::Deny\n}";
+        let expected_fn: &str = "pub fn evaluate_access(ctx: &AuthContext) -> Decision {\n    if ctx.is_admin && ctx.has_token {\n        return Decision::Allow;\n    }\n    if !ctx.is_admin || ctx.has_token {\n        return Decision::Audit;\n    }\n    Decision::Deny\n}";
         assert_eq!(generated, expected_fn);
         assert!(!generated.contains("else"));
     }

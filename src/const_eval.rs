@@ -2,16 +2,16 @@
 
 use crate::arena::{ConstGate, GateRef};
 use crate::models::{
-    EvalFrame, EvalStage, GateError, GateNode, HARD_STACK_CAP, LeafId, NodeIndex, SelectionSource,
-    ValidationLimits,
+    CONST_VALIDATION_CAP, EvalFrame, EvalStage, GateError, GateNode, HARD_STACK_CAP, LeafId,
+    NodeIndex, PolicyRule, SelectionSource, ValidationLimits,
 };
-use crate::policy::{ConstPolicy, PolicyRef, PolicyRule};
+use crate::policy::{ConstPolicy, PolicyRef};
 
-/// Fixed bottom-up DP capacity (1 KiB on stack) for `const` depth validation.
-const CONST_DEPTH_CAP: usize = 512;
-
-/// Fixed `u16` view of [`CONST_DEPTH_CAP`] for error reporting without `as` casts.
-const CONST_DEPTH_CAP_U16: u16 = 512;
+/// Compile-time `u32` conversion of [`CONST_VALIDATION_CAP`] without `as` casts.
+const CONST_VALIDATION_CAP_U32: u32 = match usize_to_u32_const(CONST_VALIDATION_CAP) {
+    Some(capacity) => capacity,
+    None => u32::MAX,
+};
 
 /// Compile-time `u16` conversion of `HARD_STACK_CAP` without `as` casts.
 const HARD_STACK_CAP_U16: u16 = usize_to_u16_saturating_const(HARD_STACK_CAP);
@@ -240,7 +240,7 @@ const fn compute_const_node_depth<Payload>(
         GateNode::Not(child) => {
             let child_depth: u16 = match get_by_u32(depths, child.get()) {
                 Some(value) => *value,
-                None => return Err(GateError::CountOverflow),
+                None => return Err(GateError::InternalInvariant),
             };
             match child_depth.checked_add(1) {
                 Some(depth) => Ok(depth),
@@ -256,11 +256,11 @@ const fn compute_const_node_depth<Payload>(
         | GateNode::Xnor(left, right) => {
             let left_depth: u16 = match get_by_u32(depths, left.get()) {
                 Some(value) => *value,
-                None => return Err(GateError::CountOverflow),
+                None => return Err(GateError::InternalInvariant),
             };
             let right_depth: u16 = match get_by_u32(depths, right.get()) {
                 Some(value) => *value,
-                None => return Err(GateError::CountOverflow),
+                None => return Err(GateError::InternalInvariant),
             };
             let deepest_child: u16 = if left_depth >= right_depth {
                 left_depth
@@ -279,7 +279,7 @@ const fn compute_const_node_depth<Payload>(
 const fn compute_depths_prefix<Payload>(
     nodes: &[GateNode<Payload>],
     max_root: NodeIndex,
-    depths: &mut [u16; CONST_DEPTH_CAP],
+    depths: &mut [u16; CONST_VALIDATION_CAP],
 ) -> Result<(), GateError> {
     let max_root_usize: usize = match u32_to_usize_const(max_root.get()) {
         Some(index) => index,
@@ -289,17 +289,21 @@ const fn compute_depths_prefix<Payload>(
         Some(len) => len,
         None => return Err(GateError::CountOverflow),
     };
-    if required_len > CONST_DEPTH_CAP {
-        return Err(GateError::StackCapacityExceeded {
-            required_depth: usize_to_u16_saturating_const(required_len),
-            capacity: CONST_DEPTH_CAP_U16,
+    if required_len > CONST_VALIDATION_CAP {
+        let required_nodes: u32 = match usize_to_u32_const(required_len) {
+            Some(count) => count,
+            None => u32::MAX,
+        };
+        return Err(GateError::ValidationTableCapacityExceeded {
+            required_nodes,
+            capacity: CONST_VALIDATION_CAP_U32,
         });
     }
     let mut current_index: usize = 0;
     while current_index < required_len {
         let node: &GateNode<Payload> = match get_by_usize(nodes, current_index) {
             Some(found) => found,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         let node_depth: u16 = match compute_const_node_depth(node, depths) {
             Ok(depth) => depth,
@@ -307,7 +311,7 @@ const fn compute_depths_prefix<Payload>(
         };
         let slot: &mut u16 = match get_mut_by_usize(depths, current_index) {
             Some(slot_ref) => slot_ref,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         *slot = node_depth;
         current_index = match current_index.checked_add(1) {
@@ -327,13 +331,13 @@ const fn measure_depth_from_root<Payload>(
     if limits.max_depth == 0 {
         return Err(GateError::DepthLimitExceeded { depth: 1, max_depth: 0 });
     }
-    let mut depths: [u16; CONST_DEPTH_CAP] = [0_u16; CONST_DEPTH_CAP];
+    let mut depths: [u16; CONST_VALIDATION_CAP] = [0_u16; CONST_VALIDATION_CAP];
     if let Err(error) = compute_depths_prefix(nodes, root, &mut depths) {
         return Err(error);
     }
     let root_depth: u16 = match get_by_u32(&depths, root.get()) {
         Some(depth) => *depth,
-        None => return Err(GateError::CountOverflow),
+        None => return Err(GateError::InternalInvariant),
     };
     if root_depth > limits.max_depth {
         return Err(GateError::DepthLimitExceeded {
@@ -374,7 +378,7 @@ const fn validate_policy_rules_and_depth<Predicate, Outcome>(
         }
         remaining_scan = tail;
     }
-    let mut depths: [u16; CONST_DEPTH_CAP] = [0_u16; CONST_DEPTH_CAP];
+    let mut depths: [u16; CONST_VALIDATION_CAP] = [0_u16; CONST_VALIDATION_CAP];
     if let Err(error) = compute_depths_prefix(nodes, max_root, &mut depths) {
         return Err(error);
     }
@@ -383,7 +387,7 @@ const fn validate_policy_rules_and_depth<Predicate, Outcome>(
     while let Some((rule, tail)) = remaining_rules.split_first() {
         let rule_depth: u16 = match get_by_u32(&depths, rule.gate_root.get()) {
             Some(depth) => *depth,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         if rule_depth > max_depth_limit {
             return Err(GateError::DepthLimitExceeded {
@@ -409,10 +413,10 @@ const fn validate_policy_const<Predicate, Outcome>(
         Some(count) => count,
         None => return Err(GateError::CountOverflow),
     };
-    if rule_count > limits.rule_limit {
+    if rule_count > limits.max_rules {
         return Err(GateError::RuleLimitExceeded {
             count: rule_count,
-            max_rules: limits.rule_limit,
+            max_rules: limits.max_rules,
         });
     }
     let node_count: u32 = match validate_topology_only_const(nodes, limits) {
@@ -461,7 +465,7 @@ const fn eval_binary_op(
         GateNode::Implies(_, _) => Ok(!left_value || right_value),
         GateNode::Xnor(_, _) => Ok(left_value == right_value),
         GateNode::True | GateNode::False | GateNode::Leaf(_) | GateNode::Not(_) => {
-            Err(GateError::CountOverflow)
+            Err(GateError::InternalInvariant)
         }
     }
 }
@@ -523,7 +527,7 @@ impl ConstEvalMachine {
     const fn set_stage(&mut self, target: usize, stage: EvalStage) -> Result<(), GateError> {
         let slot: &mut EvalFrame = match get_mut_by_usize(&mut self.scratch, target) {
             Some(slot_ref) => slot_ref,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         slot.stage = stage;
         Ok(())
@@ -539,7 +543,7 @@ impl ConstEvalMachine {
     ) -> Result<(), GateError> {
         let node: &GateNode<LeafId> = match get_by_u32(nodes, node_index.get()) {
             Some(found) => found,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         match *node {
             GateNode::True => {
@@ -591,11 +595,11 @@ impl ConstEvalMachine {
     ) -> Result<(), GateError> {
         let left_value: bool = match self.last_result {
             Some(value) => value,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         let node: &GateNode<LeafId> = match get_by_u32(nodes, node_index.get()) {
             Some(found) => found,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         match short_circuit_left(node, left_value) {
             Some(outcome) => {
@@ -623,11 +627,11 @@ impl ConstEvalMachine {
     ) -> Result<(), GateError> {
         let right_value: bool = match self.last_result {
             Some(value) => value,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         let node: &GateNode<LeafId> = match get_by_u32(nodes, node_index.get()) {
             Some(found) => found,
-            None => return Err(GateError::CountOverflow),
+            None => return Err(GateError::InternalInvariant),
         };
         let outcome: bool = match eval_binary_op(node, left_value, right_value) {
             Ok(value) => value,
@@ -650,7 +654,7 @@ impl ConstEvalMachine {
             };
             let frame: EvalFrame = match get_mut_by_usize(&mut self.scratch, top_index) {
                 Some(slot_ref) => *slot_ref,
-                None => return Err(GateError::CountOverflow),
+                None => return Err(GateError::InternalInvariant),
             };
             let step_result: Result<(), GateError> = match frame.stage {
                 EvalStage::Enter => {
@@ -661,7 +665,7 @@ impl ConstEvalMachine {
                         self.pop_with_result(top_index, !child_value);
                         Ok(())
                     }
-                    None => Err(GateError::CountOverflow),
+                    None => Err(GateError::InternalInvariant),
                 },
                 EvalStage::AfterLeft { right } => {
                     self.step_after_left(nodes, top_index, frame.node_index, right)
@@ -676,12 +680,54 @@ impl ConstEvalMachine {
         }
         match self.last_result {
             Some(outcome) => Ok(outcome),
-            None => Err(GateError::CountOverflow),
+            None => Err(GateError::InternalInvariant),
         }
     }
 }
 
-/// Validates a node slice in a `const` context without recursion, indexing, or `unsafe`.
+/// Panics at compile time when a checked `const` gate constructor fails validation.
+// Compile-time validation panic in const constructor.
+#[expect(
+    clippy::panic,
+    reason = "Compile-time validation panic in const constructor."
+)]
+const fn panic_invalid_const_gate() -> ! {
+    panic!("invalid const gate")
+}
+
+/// Panics at compile time when a checked `const` policy constructor fails validation.
+// Compile-time validation panic in const constructor.
+#[expect(
+    clippy::panic,
+    reason = "Compile-time validation panic in const constructor."
+)]
+const fn panic_invalid_const_policy() -> ! {
+    panic!("invalid const policy")
+}
+
+/// Validates a node slice in a `const` context under [`ValidationLimits::DEFAULT`].
+///
+/// # Parameters
+///
+/// - `nodes`: contiguous slice of topological [`GateNode`] entries.
+/// - `root`: index of the root node inside `nodes`.
+///
+/// # Returns
+///
+/// The validated tree depth (`>= 1`) when all topological and bound invariants hold.
+///
+/// # Errors
+///
+/// Returns [`GateError`] if `nodes` is empty, exceeds [`ValidationLimits::DEFAULT`],
+/// has a non-preceding child index, or has an out-of-bounds `root`.
+pub const fn validate_nodes_const<P>(
+    nodes: &[GateNode<P>],
+    root: NodeIndex,
+) -> Result<u16, GateError> {
+    validate_nodes_const_with_limits(nodes, root, ValidationLimits::DEFAULT)
+}
+
+/// Validates a node slice in a `const` context under explicit `limits` without recursion, indexing, or `unsafe`.
 ///
 /// # Parameters
 ///
@@ -697,7 +743,7 @@ impl ConstEvalMachine {
 ///
 /// Returns [`GateError`] if `nodes` is empty, exceeds `limits`, has a non-preceding
 /// child index, or has an out-of-bounds `root`.
-pub const fn validate_nodes_const<P>(
+pub const fn validate_nodes_const_with_limits<P>(
     nodes: &[GateNode<P>],
     root: NodeIndex,
     limits: ValidationLimits,
@@ -748,7 +794,7 @@ pub const fn evaluate_const_nodes(
     root: NodeIndex,
     leaf_values: &[bool],
 ) -> Result<bool, GateError> {
-    let validated_depth: u16 = match validate_nodes_const(nodes, root, ValidationLimits::DEFAULT) {
+    let validated_depth: u16 = match validate_nodes_const(nodes, root) {
         Ok(depth) => depth,
         Err(error) => return Err(error),
     };
@@ -776,9 +822,55 @@ impl<'nodes, P> GateRef<'nodes, P> {
         root: NodeIndex,
         limits: ValidationLimits,
     ) -> Result<Self, GateError> {
-        match validate_nodes_const(nodes, root, limits) {
+        match validate_nodes_const_with_limits(nodes, root, limits) {
             Ok(depth) => Ok(Self::from_validated_unchecked(nodes, root, depth)),
             Err(error) => Err(error),
+        }
+    }
+
+    /// Validates `nodes` at compile time under [`ValidationLimits::DEFAULT`] and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: borrowed topological slice of [`GateNode`] entries.
+    /// - `root`: index of the root node inside `nodes`.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`GateRef`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when `nodes` or `root` fails validation.
+    #[must_use]
+    pub const fn from_slice_const_checked(nodes: &'nodes [GateNode<P>], root: NodeIndex) -> Self {
+        Self::from_slice_const_with_limits_checked(nodes, root, ValidationLimits::DEFAULT)
+    }
+
+    /// Validates `nodes` at compile time under explicit `limits` and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: borrowed topological slice of [`GateNode`] entries.
+    /// - `root`: index of the root node inside `nodes`.
+    /// - `limits`: structural depth and node-count bounds.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`GateRef`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when `nodes` or `root` fails validation.
+    #[must_use]
+    pub const fn from_slice_const_with_limits_checked(
+        nodes: &'nodes [GateNode<P>],
+        root: NodeIndex,
+        limits: ValidationLimits,
+    ) -> Self {
+        match Self::from_slice_const(nodes, root, limits) {
+            Ok(gate) => gate,
+            Err(_error) => panic_invalid_const_gate(),
         }
     }
 
@@ -815,10 +907,69 @@ impl<P: Copy, const N: usize> ConstGate<P, N> {
         root: NodeIndex,
         limits: ValidationLimits,
     ) -> Result<Self, GateError> {
-        match validate_nodes_const(&nodes, root, limits) {
+        match validate_nodes_const_with_limits(&nodes, root, limits) {
             Ok(depth) => Ok(Self::from_validated_unchecked(nodes, root, depth)),
             Err(error) => Err(error),
         }
+    }
+
+    /// Validates a fixed-size node array at compile time under [`ValidationLimits::DEFAULT`] and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: fixed-size topological array of [`GateNode`] entries.
+    /// - `root`: index of the root node inside `nodes`.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`ConstGate`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when `nodes` or `root` fails validation.
+    #[must_use]
+    pub const fn from_array_const_checked(nodes: [GateNode<P>; N], root: NodeIndex) -> Self {
+        Self::from_array_const_with_limits_checked(nodes, root, ValidationLimits::DEFAULT)
+    }
+
+    /// Validates a fixed-size node array at compile time under explicit `limits` and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: fixed-size topological array of [`GateNode`] entries.
+    /// - `root`: index of the root node inside `nodes`.
+    /// - `limits`: structural depth and node-count bounds.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`ConstGate`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when `nodes` or `root` fails validation.
+    #[must_use]
+    pub const fn from_array_const_with_limits_checked(
+        nodes: [GateNode<P>; N],
+        root: NodeIndex,
+        limits: ValidationLimits,
+    ) -> Self {
+        match Self::from_array_const(nodes, root, limits) {
+            Ok(gate) => gate,
+            Err(_error) => panic_invalid_const_gate(),
+        }
+    }
+}
+
+impl<P, const N: usize> ConstGate<P, N> {
+    /// Returns a borrowed [`GateRef`] view over this fixed-array gate in a `const` context.
+    ///
+    /// # Returns
+    ///
+    /// A borrowed [`GateRef`] sharing the same validated nodes, root, and depth.
+    #[inline]
+    #[must_use]
+    pub const fn as_gate_ref_const(&self) -> GateRef<'_, P> {
+        GateRef::from_validated_unchecked(&self.nodes, self.root, self.depth)
     }
 }
 
@@ -929,6 +1080,64 @@ impl<'arena, P, O: Copy> PolicyRef<'arena, P, O> {
             nodes, rules, fallback, max_depth,
         ))
     }
+
+    /// Validates `nodes` and `rules` at compile time under [`ValidationLimits::DEFAULT`] and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: borrowed topological slice of [`GateNode`] entries.
+    /// - `rules`: ordered slice of [`PolicyRule`] entries referencing roots inside `nodes`.
+    /// - `fallback`: mandatory outcome returned when no rule matches.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`PolicyRef`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when validation fails.
+    #[must_use]
+    pub const fn from_slices_const_checked(
+        nodes: &'arena [GateNode<P>],
+        rules: &'arena [PolicyRule<O>],
+        fallback: O,
+    ) -> Self {
+        Self::from_slices_const_with_limits_checked(
+            nodes,
+            rules,
+            fallback,
+            ValidationLimits::DEFAULT,
+        )
+    }
+
+    /// Validates `nodes` and `rules` at compile time under explicit `limits` and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: borrowed topological slice of [`GateNode`] entries.
+    /// - `rules`: ordered slice of [`PolicyRule`] entries referencing roots inside `nodes`.
+    /// - `fallback`: mandatory outcome returned when no rule matches.
+    /// - `limits`: structural depth, node-count, and rule-count bounds.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`PolicyRef`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when validation fails.
+    #[must_use]
+    pub const fn from_slices_const_with_limits_checked(
+        nodes: &'arena [GateNode<P>],
+        rules: &'arena [PolicyRule<O>],
+        fallback: O,
+        limits: ValidationLimits,
+    ) -> Self {
+        match Self::from_slices_const(nodes, rules, fallback, limits) {
+            Ok(policy) => policy,
+            Err(_error) => panic_invalid_const_policy(),
+        }
+    }
 }
 
 impl<'arena, P, O> PolicyRef<'arena, P, O> {
@@ -988,6 +1197,80 @@ impl<P: Copy, O: Copy, const N: usize, const R: usize> ConstPolicy<P, O, N, R> {
         Ok(Self::from_validated_unchecked(
             nodes, rules, fallback, max_depth,
         ))
+    }
+
+    /// Validates fixed-size `nodes` and `rules` arrays at compile time under [`ValidationLimits::DEFAULT`] and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: fixed-size topological array of [`GateNode`] entries.
+    /// - `rules`: fixed-size ordered array of [`PolicyRule`] entries.
+    /// - `fallback`: mandatory outcome returned when no rule matches.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`ConstPolicy`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when validation fails.
+    #[must_use]
+    pub const fn from_arrays_const_checked(
+        nodes: [GateNode<P>; N],
+        rules: [PolicyRule<O>; R],
+        fallback: O,
+    ) -> Self {
+        Self::from_arrays_const_with_limits_checked(
+            nodes,
+            rules,
+            fallback,
+            ValidationLimits::DEFAULT,
+        )
+    }
+
+    /// Validates fixed-size `nodes` and `rules` arrays at compile time under explicit `limits` and panics on failure.
+    ///
+    /// # Parameters
+    ///
+    /// - `nodes`: fixed-size topological array of [`GateNode`] entries.
+    /// - `rules`: fixed-size ordered array of [`PolicyRule`] entries.
+    /// - `fallback`: mandatory outcome returned when no rule matches.
+    /// - `limits`: structural depth, node-count, and rule-count bounds.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`ConstPolicy`] usable directly in `const` and `static` items.
+    ///
+    /// # Panics
+    ///
+    /// Panics at compile time (or runtime if called dynamically) when validation fails.
+    #[must_use]
+    pub const fn from_arrays_const_with_limits_checked(
+        nodes: [GateNode<P>; N],
+        rules: [PolicyRule<O>; R],
+        fallback: O,
+        limits: ValidationLimits,
+    ) -> Self {
+        match Self::from_arrays_const(nodes, rules, fallback, limits) {
+            Ok(policy) => policy,
+            Err(_error) => panic_invalid_const_policy(),
+        }
+    }
+}
+
+impl<P, O, const N: usize, const R: usize> ConstPolicy<P, O, N, R> {
+    /// Returns a borrowed [`PolicyRef`] view over this fixed-array policy in a `const` context.
+    ///
+    /// # Returns
+    ///
+    /// A borrowed [`PolicyRef`] sharing the same validated nodes, rules, fallback, and max depth.
+    #[inline]
+    #[must_use]
+    pub const fn as_policy_ref_const(&self) -> PolicyRef<'_, P, O>
+    where
+        O: Copy,
+    {
+        PolicyRef::from_validated_unchecked(&self.nodes, &self.rules, self.fallback, self.max_depth)
     }
 }
 

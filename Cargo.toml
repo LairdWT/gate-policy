@@ -1,6 +1,6 @@
 [package]
 name = "gate-policy"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
@@ -19,7 +19,7 @@ serde = ["dep:serde"]
 codegen = ["alloc"]
 
 [dependencies]
-serde = { version = "1.0.228", default-features = false, optional = true }
+serde = { version = "1.0", default-features = false, optional = true }
 
 [dev-dependencies]
 serde = { version = "=1.0.228", default-features = false, features = ["derive", "alloc"] }

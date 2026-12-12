@@ -272,6 +272,9 @@ where
 }
 
 #[cfg(feature = "alloc")]
+pub use nested_de::{deserialize_nested_gate_with_limits, deserialize_nested_policy_with_limits};
+
+#[cfg(feature = "alloc")]
 mod nested_de {
     use alloc::vec::Vec;
     use core::fmt;
@@ -285,6 +288,64 @@ mod nested_de {
     use crate::models::{GateError, GateNode, NodeIndex, ValidationLimits};
     use crate::policy::{OwnedPolicy, PolicyRule};
 
+    /// Deserializes a human-readable nested expression (including `all`/`any` sugar) into a validated [`OwnedGate`] under `limits`.
+    ///
+    /// # Parameters
+    ///
+    /// - `deserializer`: any `serde` [`Deserializer`] producing the nested gate wire format.
+    /// - `limits`: structural depth and node-count bounds enforced during deserialization.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`OwnedGate`] decoded under `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `D::Error` if decoding fails or `limits` are violated.
+    pub fn deserialize_nested_gate_with_limits<'de, D, P>(
+        deserializer: D,
+        limits: ValidationLimits,
+    ) -> Result<OwnedGate<P>, D::Error>
+    where
+        D: Deserializer<'de>,
+        P: Deserialize<'de>,
+    {
+        let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
+        let root: NodeIndex =
+            NestedExprSeed { builder: &mut builder, limits, depth: 1 }.deserialize(deserializer)?;
+        builder.build(root).map_err(DeError::custom)
+    }
+
+    /// Deserializes a human-readable policy document into a validated shared-arena [`OwnedPolicy`] under `limits`.
+    ///
+    /// # Parameters
+    ///
+    /// - `deserializer`: any `serde` [`Deserializer`] producing the nested policy wire format.
+    /// - `limits`: structural depth, node-count, and rule-count bounds enforced during deserialization.
+    ///
+    /// # Returns
+    ///
+    /// A validated [`OwnedPolicy`] decoded under `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `D::Error` if decoding fails or `limits` are violated.
+    pub fn deserialize_nested_policy_with_limits<'de, D, P, O>(
+        deserializer: D,
+        limits: ValidationLimits,
+    ) -> Result<OwnedPolicy<P, O>, D::Error>
+    where
+        D: Deserializer<'de>,
+        P: Deserialize<'de>,
+        O: Deserialize<'de>,
+    {
+        deserializer.deserialize_struct(
+            "Policy",
+            NESTED_POLICY_FIELDS,
+            NestedPolicyVisitor::<P, O> { limits, _marker: PhantomData },
+        )
+    }
+
     /// Deserializes a human-readable nested expression (including `all`/`any` sugar) directly into a validated [`OwnedGate`].
     impl<'de, P> Deserialize<'de> for OwnedGate<P>
     where
@@ -294,11 +355,7 @@ mod nested_de {
         where
             D: Deserializer<'de>,
         {
-            let limits: ValidationLimits = ValidationLimits::DEFAULT;
-            let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
-            let root: NodeIndex = NestedExprSeed { builder: &mut builder, limits, depth: 1 }
-                .deserialize(deserializer)?;
-            builder.build(root).map_err(DeError::custom)
+            deserialize_nested_gate_with_limits(deserializer, ValidationLimits::DEFAULT)
         }
     }
 
@@ -312,11 +369,7 @@ mod nested_de {
         where
             D: Deserializer<'de>,
         {
-            deserializer.deserialize_struct(
-                "Policy",
-                NESTED_POLICY_FIELDS,
-                NestedPolicyVisitor::<P, O>(PhantomData),
-            )
+            deserialize_nested_policy_with_limits(deserializer, ValidationLimits::DEFAULT)
         }
     }
 
@@ -504,12 +557,10 @@ mod nested_de {
                 push_binary_node(builder, key, left, right).map_err(DeError::custom)
             }
             NestedOpKey::All | NestedOpKey::Any => {
-                let child_depth: u16 =
-                    increment_depth(depth, limits.max_depth).map_err(DeError::custom)?;
                 let operands: Vec<NodeIndex> = map.next_value_seed(ListOperandsSeed {
                     builder: &mut *builder,
                     limits,
-                    child_depth,
+                    parent_depth: depth,
                 })?;
                 push_list_node(builder, key, &operands).map_err(DeError::custom)
             }
@@ -643,7 +694,7 @@ mod nested_de {
     struct ListOperandsSeed<'builder, P> {
         builder: &'builder mut GateBuilder<P>,
         limits: ValidationLimits,
-        child_depth: u16,
+        parent_depth: u16,
     }
 
     impl<'de, P> DeserializeSeed<'de> for ListOperandsSeed<'_, P>
@@ -659,7 +710,7 @@ mod nested_de {
             deserializer.deserialize_seq(ListOperandsVisitor {
                 builder: self.builder,
                 limits: self.limits,
-                child_depth: self.child_depth,
+                parent_depth: self.parent_depth,
             })
         }
     }
@@ -667,7 +718,19 @@ mod nested_de {
     struct ListOperandsVisitor<'builder, P> {
         builder: &'builder mut GateBuilder<P>,
         limits: ValidationLimits,
-        child_depth: u16,
+        parent_depth: u16,
+    }
+
+    /// Checks that a sequence has no trailing element, returning `error` if one is present.
+    fn reject_extra_element<'de, Seq: SeqAccess<'de>>(
+        seq: &mut Seq,
+        error: GateError,
+    ) -> Result<(), Seq::Error> {
+        let extra: Option<IgnoredAny> = seq.next_element()?;
+        if extra.is_some() {
+            return Err(DeError::custom(error));
+        }
+        Ok(())
     }
 
     impl<'de, P> Visitor<'de> for ListOperandsVisitor<'_, P>
@@ -689,21 +752,55 @@ mod nested_de {
                 usize::try_from(self.limits.max_nodes).unwrap_or(usize::MAX);
             let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_nodes_usize);
             let mut operands: Vec<NodeIndex> = Vec::with_capacity(initial_cap);
-            while let Some(node) = seq.next_element_seed(NestedExprSeed {
+            if max_nodes_usize == 0 {
+                reject_extra_element(
+                    &mut seq,
+                    GateError::NodeLimitExceeded { count: 1, max_nodes: self.limits.max_nodes },
+                )?;
+                return Ok(operands);
+            }
+            let Some(first): Option<NodeIndex> = seq.next_element_seed(NestedExprSeed {
                 builder: &mut *builder,
                 limits: self.limits,
-                depth: self.child_depth,
-            })? {
+                depth: self.parent_depth,
+            })?
+            else {
+                return Ok(operands);
+            };
+            operands.push(first);
+            if self.parent_depth >= self.limits.max_depth {
+                let depth_error: GateError =
+                    match increment_depth(self.parent_depth, self.limits.max_depth) {
+                        Ok(_depth) => GateError::DepthLimitExceeded {
+                            depth: self.parent_depth,
+                            max_depth: self.limits.max_depth,
+                        },
+                        Err(err) => err,
+                    };
+                reject_extra_element(&mut seq, depth_error)?;
+                return Ok(operands);
+            }
+            let child_depth: u16 = increment_depth(self.parent_depth, self.limits.max_depth)
+                .map_err(DeError::custom)?;
+            while let Some(node) = {
                 if operands.len() >= max_nodes_usize {
                     let count: u32 = u32::try_from(operands.len())
                         .ok()
                         .and_then(|len_u32: u32| len_u32.checked_add(1))
                         .unwrap_or(u32::MAX);
-                    return Err(DeError::custom(GateError::NodeLimitExceeded {
-                        count,
-                        max_nodes: self.limits.max_nodes,
-                    }));
+                    reject_extra_element(
+                        &mut seq,
+                        GateError::NodeLimitExceeded { count, max_nodes: self.limits.max_nodes },
+                    )?;
+                    None
+                } else {
+                    seq.next_element_seed(NestedExprSeed {
+                        builder: &mut *builder,
+                        limits: self.limits,
+                        depth: child_depth,
+                    })?
                 }
+            } {
                 operands.push(node);
             }
             Ok(operands)
@@ -812,6 +909,13 @@ mod nested_de {
                     &"policy rule with `gate` and `outcome`",
                 ));
             };
+            let extra: Option<IgnoredAny> = seq.next_element()?;
+            if extra.is_some() {
+                return Err(DeError::invalid_length(
+                    3,
+                    &"policy rule with `gate` and `outcome`",
+                ));
+            }
             Ok(PolicyRule::new(gate_root, outcome))
         }
 
@@ -901,24 +1005,32 @@ mod nested_de {
         {
             let builder: &mut GateBuilder<P> = self.builder;
             let max_rules_usize: usize =
-                usize::try_from(self.limits.rule_limit).unwrap_or(usize::MAX);
+                usize::try_from(self.limits.max_rules).unwrap_or(usize::MAX);
             let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_rules_usize);
             let mut rules: Vec<PolicyRule<O>> = Vec::with_capacity(initial_cap);
-            while let Some(rule) = seq.next_element_seed(NestedRuleSeed {
-                builder: &mut *builder,
-                limits: self.limits,
-                _outcome_marker: PhantomData,
-            })? {
+            loop {
                 if rules.len() >= max_rules_usize {
-                    let count: u32 = u32::try_from(rules.len())
-                        .ok()
-                        .and_then(|len_u32: u32| len_u32.checked_add(1))
-                        .unwrap_or(u32::MAX);
-                    return Err(DeError::custom(GateError::RuleLimitExceeded {
-                        count,
-                        max_rules: self.limits.rule_limit,
-                    }));
+                    let extra: Option<IgnoredAny> = seq.next_element()?;
+                    if extra.is_some() {
+                        let count: u32 = u32::try_from(rules.len())
+                            .ok()
+                            .and_then(|len_u32: u32| len_u32.checked_add(1))
+                            .unwrap_or(u32::MAX);
+                        return Err(DeError::custom(GateError::RuleLimitExceeded {
+                            count,
+                            max_rules: self.limits.max_rules,
+                        }));
+                    }
+                    break;
                 }
+                let Some(rule): Option<PolicyRule<O>> = seq.next_element_seed(NestedRuleSeed {
+                    builder: &mut *builder,
+                    limits: self.limits,
+                    _outcome_marker: PhantomData,
+                })?
+                else {
+                    break;
+                };
                 rules.push(rule);
             }
             Ok(rules)
@@ -960,7 +1072,10 @@ mod nested_de {
         }
     }
 
-    struct NestedPolicyVisitor<P, O>(PhantomData<fn() -> (P, O)>);
+    struct NestedPolicyVisitor<P, O> {
+        limits: ValidationLimits,
+        _marker: PhantomData<fn() -> (P, O)>,
+    }
 
     impl<'de, P, O> Visitor<'de> for NestedPolicyVisitor<P, O>
     where
@@ -977,7 +1092,7 @@ mod nested_de {
         where
             Seq: SeqAccess<'de>,
         {
-            let limits: ValidationLimits = ValidationLimits::DEFAULT;
+            let limits: ValidationLimits = self.limits;
             let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
             let Some(rules): Option<Vec<PolicyRule<O>>> =
                 seq.next_element_seed(NestedRulesSeed {
@@ -991,6 +1106,10 @@ mod nested_de {
             let Some(fallback): Option<O> = seq.next_element()? else {
                 return Err(DeError::invalid_length(1, &self));
             };
+            let extra: Option<IgnoredAny> = seq.next_element()?;
+            if extra.is_some() {
+                return Err(DeError::invalid_length(3, &self));
+            }
             let (nodes, final_limits): (Vec<GateNode<P>>, ValidationLimits) = builder.into_parts();
             OwnedPolicy::from_parts(nodes, rules, fallback, final_limits).map_err(DeError::custom)
         }
@@ -999,7 +1118,7 @@ mod nested_de {
         where
             Map: MapAccess<'de>,
         {
-            let limits: ValidationLimits = ValidationLimits::DEFAULT;
+            let limits: ValidationLimits = self.limits;
             let mut builder: GateBuilder<P> = GateBuilder::with_limits(limits);
             let mut rules: Option<Vec<PolicyRule<O>>> = None;
             let mut fallback: Option<O> = None;

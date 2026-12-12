@@ -5,6 +5,34 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-12
+
+### Added
+
+- Declarative compile-time macros `const_gate!` and `const_policy!` supporting all 11 boolean operators, n-ary `all(...)` / `any(...)`, empty-rule policies, and outer doc attributes without manual node indexing.
+- Panicking compile-time checked constructors and `const` reference views: `GateRef::from_slice_const[_with_limits]_checked`, `ConstGate::from_array_const[_with_limits]_checked`, `PolicyRef::from_slices_const[_with_limits]_checked`, `ConstPolicy::from_arrays_const[_with_limits]_checked`, `ConstGate::as_gate_ref_const`, and `ConstPolicy::as_policy_ref_const`.
+- `define_const_gate_evaluator!` and `define_const_policy_selector!` support for outer attributes (including doc comments) and `ConstGate` / `ConstPolicy` inputs.
+- Fixed-capacity `#![no_std]` trace sink `FixedTraceSink<CAP>` (`new`, `Default`, `clear`, `len`, `is_empty`, `capacity`, `is_truncated`, `dropped`, `last_leaf_index`), `TraceEvent::EMPTY` / `TraceEvent::new`, `TraceEventKind::RuleEvaluated`, and `Policy::select_all_trace`.
+- Typed two-phase compact deserialization helpers `decode_compact_gate_with_limits` and `decode_compact_policy_with_limits` returning `CompactDecodeError<E>` (`Deserialize(E)` vs `Validation(GateError)`).
+- Limits-aware nested deserialization entry points `deserialize_nested_gate_with_limits` and `deserialize_nested_policy_with_limits`.
+- `CodegenConfig` (`DEFAULT`, `new`, `with_max_bytes`, `with_visibility`, `with_eager_hoisting`) with `emit_gate_expr_with_config` and `emit_policy_fn_with_config`.
+- `Policy` parity methods: `Policy::normalize`, `Policy::normalize_with_limits`, `Policy::simplify_with_limits`, `Policy::simplify_eq_with_limits`, `Policy::try_select_first_with_scratch`, and `Policy::try_select_all_with_scratch`.
+- Fluent `ValidationLimits::with_max_depth` and `ValidationLimits::with_max_nodes` builders.
+- `GateError::ValidationTableCapacityExceeded` for fixed-capacity `#![no_std]` (`NO_ALLOC_VALIDATION_CAP`) and `const` (`CONST_VALIDATION_CAP`) bottom-up validation tables.
+
+### Changed
+
+- Sealed internal module paths (`arena`, `builder`, `codegen`, `const_eval`, `eval`, `macros`, `models`, `policy`, `serde_compact`, `serde_nested`, `simplify`, `trace`) as private; all public types and functions are now exported flat at the crate root `gate_policy::*`.
+- Unified `Policy::simplify(&self)` and `Policy::simplify_eq(&self)` to zero-argument default-limits signatures matching `Gate::simplify(&self)` (explicit limits moved to `*_with_limits`).
+- Marked `ValidationLimits`, `TraceEvent`, `TraceEventKind`, `CompactDecodeError`, and `CodegenConfig` as `#[non_exhaustive]`.
+- `codegen` now preserves strict left-to-right short-circuiting and policy rule ordering by default (hoisting only unconditional entry-spine shared nodes unless `CodegenConfig::with_eager_hoisting(true)` is set) and emits warning-free negations (`!ctx.flag`, `!(a && b)`).
+- `GateRef<'_, P>` and `PolicyRef<'_, P, O>` now implement `Copy`, `Clone`, and `Hash` even when `P` is non-`Copy` (`O: Copy` for `PolicyRef`).
+
+### Fixed
+
+- Prefixed unused context parameter names with `_` in `emit_policy_fn` when a policy contains only constant (`True`/`False`) rules with no leaf references.
+- Fixed nested `serde` list deserialization (`{"all": []}` / `{"all": [leaf]}`) at `max_depth` and rejected trailing elements exceeding depth or node limits.
+
 ## [0.2.0] - 2026-12-11
 
 ### Added

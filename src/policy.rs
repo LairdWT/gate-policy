@@ -1,6 +1,8 @@
 //! Deterministic ordered selection policies (`Policy`) with mandatory explicit fallback.
 
 use core::convert::Infallible;
+use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
@@ -8,6 +10,9 @@ use alloc::vec::Vec;
 #[cfg(feature = "alloc")]
 use crate::builder::GateBuilder;
 use crate::eval::eval_nodes_with_scratch;
+#[cfg(not(feature = "alloc"))]
+use crate::models::NO_ALLOC_VALIDATION_CAP;
+pub(crate) use crate::models::PolicyRule;
 use crate::models::{
     EvalFrame, GateError, GateNode, HARD_STACK_CAP, NodeIndex, SelectionSource, ValidationLimits,
 };
@@ -23,35 +28,8 @@ pub type ConstPolicy<P, O, const N: usize, const R: usize> =
 /// Owned heap-backed validated policy.
 pub type OwnedPolicy<P, O> = Policy<P, O, Vec<GateNode<P>>, Vec<PolicyRule<O>>>;
 
-/// One ordered rule pairing a gate root inside a shared arena with a typed outcome `O`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PolicyRule<O> {
-    /// Root [`NodeIndex`] of this rule's condition inside the policy's shared arena.
-    pub gate_root: NodeIndex,
-    /// Typed outcome returned when this rule's gate evaluates to `true`.
-    pub outcome: O,
-}
-
-impl<O> PolicyRule<O> {
-    /// Creates a new policy rule.
-    ///
-    /// # Parameters
-    ///
-    /// - `gate_root`: root [`NodeIndex`] of the condition gate.
-    /// - `outcome`: typed outcome value selected when the gate matches.
-    ///
-    /// # Returns
-    ///
-    /// A [`PolicyRule`] binding `gate_root` to `outcome`.
-    #[inline]
-    #[must_use]
-    pub const fn new(gate_root: NodeIndex, outcome: O) -> Self {
-        Self { gate_root, outcome }
-    }
-}
-
 /// Ordered rule table over a shared [`GateNode`] arena with a mandatory explicit fallback.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Policy<P, O, NodeStorage, RuleStorage> {
     /// Shared topological node arena referenced by every rule.
     pub(crate) nodes: NodeStorage,
@@ -62,12 +40,71 @@ pub struct Policy<P, O, NodeStorage, RuleStorage> {
     /// Maximum validated depth across every rule in `rules`.
     pub(crate) max_depth: u16,
     /// Marker retaining leaf type parameter `P`.
-    pub(crate) _leaf_marker: core::marker::PhantomData<P>,
+    pub(crate) _leaf_marker: PhantomData<P>,
 }
 
-impl<P: Copy, O: Copy, NodeStorage: Copy, RuleStorage: Copy> Copy
-    for Policy<P, O, NodeStorage, RuleStorage>
+impl<P, O, NodeStorage, RuleStorage> Clone for Policy<P, O, NodeStorage, RuleStorage>
+where
+    O: Clone,
+    NodeStorage: Clone,
+    RuleStorage: Clone,
 {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self {
+            nodes: self.nodes.clone(),
+            rules: self.rules.clone(),
+            fallback: self.fallback.clone(),
+            max_depth: self.max_depth,
+            _leaf_marker: PhantomData,
+        }
+    }
+}
+
+impl<P, O, NodeStorage, RuleStorage> Copy for Policy<P, O, NodeStorage, RuleStorage>
+where
+    O: Copy,
+    NodeStorage: Copy,
+    RuleStorage: Copy,
+{
+}
+
+impl<P, O, NodeStorage, RuleStorage> PartialEq for Policy<P, O, NodeStorage, RuleStorage>
+where
+    O: PartialEq,
+    NodeStorage: PartialEq,
+    RuleStorage: PartialEq,
+{
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+            && self.rules == other.rules
+            && self.fallback == other.fallback
+            && self.max_depth == other.max_depth
+    }
+}
+
+impl<P, O, NodeStorage, RuleStorage> Eq for Policy<P, O, NodeStorage, RuleStorage>
+where
+    O: Eq,
+    NodeStorage: Eq,
+    RuleStorage: Eq,
+{
+}
+
+impl<P, O, NodeStorage, RuleStorage> Hash for Policy<P, O, NodeStorage, RuleStorage>
+where
+    O: Hash,
+    NodeStorage: Hash,
+    RuleStorage: Hash,
+{
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.nodes.hash(state);
+        self.rules.hash(state);
+        self.fallback.hash(state);
+        self.max_depth.hash(state);
+    }
 }
 
 impl<P, O, NodeStorage, RuleStorage> Policy<P, O, NodeStorage, RuleStorage>
@@ -101,10 +138,10 @@ where
         let rule_slice: &[PolicyRule<O>] = rules.as_ref();
         let rule_count: u32 = u32::try_from(rule_slice.len())
             .map_err(|_conversion_error| GateError::CountOverflow)?;
-        if rule_count > limits.rule_limit {
+        if rule_count > limits.max_rules {
             return Err(GateError::RuleLimitExceeded {
                 count: rule_count,
-                max_rules: limits.rule_limit,
+                max_rules: limits.max_rules,
             });
         }
         let node_count: u32 = u32::try_from(node_slice.len())
@@ -436,8 +473,55 @@ where
         self.try_select_all_with_scratch(&mut scratch, evaluate_leaf, on_match)
     }
 
-    /// Evaluates rules in order using `scratch` and a fallible leaf callback.
-    fn try_select_first_with_source_scratch<E, F>(
+    /// Evaluates rules in order using caller-owned `scratch` and a fallible leaf callback,
+    /// returning the first match or fallback.
+    ///
+    /// # Parameters
+    ///
+    /// - `scratch`: caller-owned slice of [`EvalFrame`] with length `>= self.max_depth()`.
+    /// - `evaluate_leaf`: fallible closure returning `Result<bool, E>` per visited leaf.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Ok(&O))` on success, `Ok(Err(GateError))` if stack capacity is exceeded,
+    /// or `Err(E)` on the first leaf failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first leaf error `E` without evaluating remaining rules or short-circuited leaves.
+    pub fn try_select_first_with_scratch<E, F>(
+        &self,
+        scratch: &mut [EvalFrame],
+        evaluate_leaf: F,
+    ) -> Result<Result<&O, GateError>, E>
+    where
+        F: FnMut(&P) -> Result<bool, E>,
+    {
+        let selection: Result<(&O, SelectionSource), GateError> =
+            self.try_select_first_with_source_scratch(scratch, evaluate_leaf)?;
+        match selection {
+            Ok((outcome, _source)) => Ok(Ok(outcome)),
+            Err(error) => Ok(Err(error)),
+        }
+    }
+
+    /// Evaluates rules in order using caller-owned `scratch` and a fallible leaf callback,
+    /// returning the selected outcome and [`SelectionSource`].
+    ///
+    /// # Parameters
+    ///
+    /// - `scratch`: caller-owned slice of [`EvalFrame`] with length `>= self.max_depth()`.
+    /// - `evaluate_leaf`: fallible closure returning `Result<bool, E>` per visited leaf.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Ok((&O, SelectionSource)))` on success, `Ok(Err(GateError))` if stack capacity is exceeded,
+    /// or `Err(E)` on the first leaf failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first leaf error `E` without evaluating remaining rules or short-circuited leaves.
+    pub fn try_select_first_with_source_scratch<E, F>(
         &self,
         scratch: &mut [EvalFrame],
         mut evaluate_leaf: F,
@@ -466,8 +550,24 @@ where
         Ok(Ok((&self.fallback, SelectionSource::Fallback)))
     }
 
-    /// Evaluates every rule in order using `scratch` and a fallible leaf callback.
-    fn try_select_all_with_scratch<E, F, M>(
+    /// Evaluates every rule in order using caller-owned `scratch` and a fallible leaf callback,
+    /// invoking `on_match` per match.
+    ///
+    /// # Parameters
+    ///
+    /// - `scratch`: caller-owned slice of [`EvalFrame`] with length `>= self.max_depth()`.
+    /// - `evaluate_leaf`: fallible closure returning `Result<bool, E>` per visited leaf.
+    /// - `on_match`: callback receiving `(rule_index, &outcome)` for every matching rule.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(Ok(usize))` reporting the total match count, `Ok(Err(GateError))` if stack capacity is exceeded,
+    /// or `Err(E)` on the first leaf failure.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first leaf error `E` without evaluating remaining rules.
+    pub fn try_select_all_with_scratch<E, F, M>(
         &self,
         scratch: &mut [EvalFrame],
         mut evaluate_leaf: F,
@@ -511,7 +611,7 @@ where
         fallback: O,
         max_depth: u16,
     ) -> Self {
-        Self { nodes, rules, fallback, max_depth, _leaf_marker: core::marker::PhantomData }
+        Self { nodes, rules, fallback, max_depth, _leaf_marker: PhantomData }
     }
 }
 
@@ -776,15 +876,7 @@ fn compute_policy_depth_alloc<P, O>(
     Ok(max_seen_depth)
 }
 
-/// Fixed bottom-up DP capacity (2 KiB on stack) used when `alloc` is disabled.
-#[cfg(not(feature = "alloc"))]
-const NO_ALLOC_DEPTH_CAP: usize = 1024;
-
-/// Fixed `u16` view of [`NO_ALLOC_DEPTH_CAP`] for error reporting without `as` casts.
-#[cfg(not(feature = "alloc"))]
-const NO_ALLOC_DEPTH_CAP_U16: u16 = 1024;
-
-/// Computes maximum rule depth across all rules using a fixed `[u16; 1024]` scratch table.
+/// Computes maximum rule depth across all rules using a fixed `[u16; NO_ALLOC_VALIDATION_CAP]` table.
 #[cfg(not(feature = "alloc"))]
 fn compute_policy_depth_no_alloc<P, O>(
     nodes: &[GateNode<P>],
@@ -800,14 +892,12 @@ fn compute_policy_depth_no_alloc<P, O>(
     let required_len: usize = max_root_usize
         .checked_add(1)
         .ok_or(GateError::CountOverflow)?;
-    if required_len > NO_ALLOC_DEPTH_CAP {
-        let required_u16: u16 = u16::try_from(required_len).unwrap_or(u16::MAX);
-        return Err(GateError::StackCapacityExceeded {
-            required_depth: required_u16,
-            capacity: NO_ALLOC_DEPTH_CAP_U16,
-        });
+    if required_len > NO_ALLOC_VALIDATION_CAP {
+        let required_nodes: u32 = u32::try_from(required_len).unwrap_or(u32::MAX);
+        let capacity: u32 = u32::try_from(NO_ALLOC_VALIDATION_CAP).unwrap_or(u32::MAX);
+        return Err(GateError::ValidationTableCapacityExceeded { required_nodes, capacity });
     }
-    let mut depths: [u16; NO_ALLOC_DEPTH_CAP] = [0_u16; NO_ALLOC_DEPTH_CAP];
+    let mut depths: [u16; NO_ALLOC_VALIDATION_CAP] = [0_u16; NO_ALLOC_VALIDATION_CAP];
     let prefix: &[GateNode<P>] = nodes.get(..required_len).ok_or(GateError::CountOverflow)?;
     for (index, node) in prefix.iter().enumerate() {
         let node_depth: u16 = compute_single_node_depth(node, &depths)?;

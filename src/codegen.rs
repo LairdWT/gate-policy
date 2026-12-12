@@ -37,12 +37,130 @@ pub trait PolicyCodegenOutcome {
     fn emit_outcome(&self, output: &mut String) -> fmt::Result;
 }
 
-/// Reachability flags and exact incoming-edge counts for a node slice prefix.
+/// Configuration controlling Rust source emission for [`Gate`] and [`Policy`] arenas.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CodegenConfig {
+    /// Maximum permitted byte length of the emitted Rust source string.
+    pub max_bytes: usize,
+    /// Visibility qualifier emitted before `fn` in generated policy functions (e.g. `"pub"` or `""`).
+    pub visibility: &'static str,
+    /// When `true`, hoists all shared compound DAG nodes eagerly at entry, even across short-circuiting branches.
+    ///
+    /// Defaults to `false`, which hoists only nodes on the unconditional entry evaluation spine so
+    /// strict left-to-right short-circuiting and policy rule ordering are preserved.
+    pub hoist_shared_eagerly: bool,
+}
+
+impl CodegenConfig {
+    /// Default codegen configuration (`max_bytes = DEFAULT_MAX_CODEGEN_BYTES`, `visibility = "pub"`, `hoist_shared_eagerly = false`).
+    pub const DEFAULT: Self = Self {
+        max_bytes: DEFAULT_MAX_CODEGEN_BYTES,
+        visibility: "pub",
+        hoist_shared_eagerly: false,
+    };
+
+    /// Creates a new [`CodegenConfig`] initialized to [`CodegenConfig::DEFAULT`].
+    ///
+    /// # Returns
+    ///
+    /// The default [`CodegenConfig`] value.
+    #[inline]
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::DEFAULT
+    }
+
+    /// Returns a copy of this configuration with an explicit maximum emitted byte budget.
+    ///
+    /// # Parameters
+    ///
+    /// - `max_bytes`: maximum permitted byte length of generated source output.
+    ///
+    /// # Returns
+    ///
+    /// A [`CodegenConfig`] value using `max_bytes`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns a copy of this configuration with an explicit Rust function visibility qualifier.
+    ///
+    /// # Parameters
+    ///
+    /// - `visibility`: visibility prefix such as `"pub"`, `"pub(crate)"`, or `""` for private.
+    ///
+    /// # Returns
+    ///
+    /// A [`CodegenConfig`] value using `visibility`.
+    #[inline]
+    #[must_use]
+    pub const fn with_visibility(mut self, visibility: &'static str) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    /// Returns a copy of this configuration controlling eager hoisting of shared compound nodes.
+    ///
+    /// # Parameters
+    ///
+    /// - `hoist`: when `true`, hoist all shared compound nodes eagerly; when `false`, hoist only
+    ///   unconditionally evaluated entry-spine nodes to preserve strict short-circuiting.
+    ///
+    /// # Returns
+    ///
+    /// A [`CodegenConfig`] value with `hoist_shared_eagerly` set to `hoist`.
+    #[inline]
+    #[must_use]
+    pub const fn with_eager_hoisting(mut self, hoist: bool) -> Self {
+        self.hoist_shared_eagerly = hoist;
+        self
+    }
+}
+
+impl Default for CodegenConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Reachability flags, unconditional entry-spine flags, and incoming-edge counts for a node slice prefix.
 struct ReachabilityInfo {
     /// Whether each node in `0..limit_len` is reachable from at least one root.
     reachable: Vec<bool>,
+    /// Whether each node in `0..limit_len` is unconditionally evaluated on entry before any short-circuit.
+    unconditional: Vec<bool>,
     /// Incoming edge count (root uses plus reachable parent child references) per node.
     in_degree: Vec<u32>,
+}
+
+/// Active output byte count and configured byte limit for bounded code generation.
+#[derive(Clone, Copy)]
+struct CodegenBudget {
+    /// Bytes already written to the outer output buffer.
+    output_bytes: usize,
+    /// Maximum permitted byte length of the final emitted source.
+    max_bytes: usize,
+}
+
+/// Metadata describing the generated Rust signature of a lowered policy function.
+struct PolicySignature<'a> {
+    /// Visibility qualifier emitted before `fn` (trimmed; empty for private).
+    visibility: &'a str,
+    /// Identifier of the emitted Rust function.
+    fn_name: &'a str,
+    /// Identifier of the context parameter.
+    input_ident: &'a str,
+    /// Rust type spelling of the context parameter.
+    input_type: &'a str,
+    /// Rust return type spelling of the emitted function.
+    outcome_type: &'a str,
+    /// Whether the context parameter is unused and should carry a leading `_`.
+    unused_input: bool,
 }
 
 /// Formatting mode for shared `let gate_node_{idx}: bool = ...;` bindings.
@@ -56,7 +174,7 @@ enum BindingStyle {
     FunctionBody,
 }
 
-/// Operator delimiters and leaf-wrapping policy for one binary gate node.
+/// Operator delimiters for one binary gate node.
 #[derive(Clone, Copy)]
 struct BinaryTemplate {
     /// Opening delimiter before the left operand.
@@ -65,19 +183,12 @@ struct BinaryTemplate {
     infix: &'static str,
     /// Closing delimiter after the right operand.
     suffix: &'static str,
-    /// Whether a compound-like leaf on the left still requires enclosing parentheses.
-    wrap_left_leaf: bool,
 }
 
 impl BinaryTemplate {
-    /// Creates an operator delimiter template with left-leaf parenthesization control.
-    const fn new(
-        prefix: &'static str,
-        infix: &'static str,
-        suffix: &'static str,
-        wrap_left_leaf: bool,
-    ) -> Self {
-        Self { prefix, infix, suffix, wrap_left_leaf }
+    /// Creates an operator delimiter template.
+    const fn new(prefix: &'static str, infix: &'static str, suffix: &'static str) -> Self {
+        Self { prefix, infix, suffix }
     }
 }
 
@@ -91,7 +202,8 @@ struct ParenScanState {
     escaped: bool,
 }
 
-/// Lowers a validated [`Gate`] iteratively into a deterministic Rust boolean expression string.
+/// Lowers a validated [`Gate`] iteratively into a deterministic Rust boolean expression string
+/// using [`CodegenConfig::DEFAULT`].
 ///
 /// # Parameters
 ///
@@ -100,7 +212,7 @@ struct ParenScanState {
 ///
 /// # Returns
 ///
-/// `Ok(String)` containing a valid Rust boolean expression with explicit parentheses.
+/// `Ok(String)` containing a valid Rust boolean expression preserving strict short-circuiting.
 ///
 /// # Errors
 ///
@@ -108,6 +220,34 @@ struct ParenScanState {
 pub fn emit_gate_expr<P, Storage>(
     gate: &Gate<P, Storage>,
     input_ident: &str,
+) -> Result<String, GateError>
+where
+    P: GateCodegenLeaf,
+    Storage: AsRef<[GateNode<P>]>,
+{
+    emit_gate_expr_with_config(gate, input_ident, CodegenConfig::DEFAULT)
+}
+
+/// Lowers a validated [`Gate`] iteratively into a deterministic Rust boolean expression string
+/// using an explicit [`CodegenConfig`].
+///
+/// # Parameters
+///
+/// - `gate`: validated gate arena to lower.
+/// - `input_ident`: parameter name passed to [`GateCodegenLeaf::emit_expr`].
+/// - `config`: codegen limits and shared-node hoisting configuration.
+///
+/// # Returns
+///
+/// `Ok(String)` containing a valid Rust boolean expression bounded by `config.max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GateError`] if arena validation invariants, formatting, or `config.max_bytes` fail.
+pub fn emit_gate_expr_with_config<P, Storage>(
+    gate: &Gate<P, Storage>,
+    input_ident: &str,
+    config: CodegenConfig,
 ) -> Result<String, GateError>
 where
     P: GateCodegenLeaf,
@@ -121,10 +261,10 @@ where
     let root_raw: u32 = gate.root().get();
     let limit_len: usize = checked_prefix_len(nodes.len(), root_raw)?;
     let info: ReachabilityInfo = compute_gate_reachability(nodes, gate.root(), limit_len)?;
-    let has_bindings: bool = has_any_shared_compound(nodes, &info)?;
+    let has_bindings: bool = has_any_hoisted_node(nodes, &info, config.hoist_shared_eagerly)?;
     let mut output: String = String::new();
     let binding_style: BindingStyle = if has_bindings {
-        append_bounded_str(&mut output, "{ ")?;
+        append_bounded_str(&mut output, "{ ", config.max_bytes)?;
         BindingStyle::Inline
     } else {
         BindingStyle::None
@@ -137,6 +277,7 @@ where
         input_ident,
         &mut output,
         binding_style,
+        config,
     )?;
     let root_index: usize = usize_from_u32(root_raw)?;
     let root_slot: &mut Option<String> =
@@ -147,12 +288,13 @@ where
     }
 
     let root_body: &str = strip_one_outer_paren_pair(root_expr.as_str());
-    append_bounded_str(&mut output, root_body)?;
-    append_bounded_str(&mut output, " }")?;
+    append_bounded_str(&mut output, root_body, config.max_bytes)?;
+    append_bounded_str(&mut output, " }", config.max_bytes)?;
     Ok(output)
 }
 
-/// Lowers a validated [`Policy`] iteratively into a complete Rust selection function.
+/// Lowers a validated [`Policy`] iteratively into a complete Rust selection function
+/// using [`CodegenConfig::DEFAULT`].
 ///
 /// # Parameters
 ///
@@ -182,20 +324,64 @@ where
     NodeStorage: AsRef<[GateNode<P>]>,
     RuleStorage: AsRef<[PolicyRule<O>]>,
 {
-    let nodes: &[GateNode<P>] = policy.nodes();
-    let rules: &[PolicyRule<O>] = policy.rules();
-    let mut output: String = String::new();
-    append_fn_signature(
-        &mut output,
+    emit_policy_fn_with_config(
+        policy,
         fn_name,
         input_ident,
         input_type,
         outcome_type,
-        rules.is_empty(),
-    )?;
+        CodegenConfig::DEFAULT,
+    )
+}
+
+/// Lowers a validated [`Policy`] iteratively into a complete Rust selection function
+/// using an explicit [`CodegenConfig`].
+///
+/// # Parameters
+///
+/// - `policy`: validated policy table to lower.
+/// - `fn_name`: identifier of the emitted Rust function.
+/// - `input_ident`: identifier of the context parameter.
+/// - `input_type`: Rust type spelling of the context parameter.
+/// - `outcome_type`: Rust return type spelling of the emitted function.
+/// - `config`: codegen limits, function visibility, and shared-node hoisting configuration.
+///
+/// # Returns
+///
+/// `Ok(String)` containing a formatted Rust function bounded by `config.max_bytes`.
+///
+/// # Errors
+///
+/// Returns [`GateError`] if lowering any rule gate, formatting, or `config.max_bytes` fail.
+pub fn emit_policy_fn_with_config<P, O, NodeStorage, RuleStorage>(
+    policy: &Policy<P, O, NodeStorage, RuleStorage>,
+    fn_name: &str,
+    input_ident: &str,
+    input_type: &str,
+    outcome_type: &str,
+    config: CodegenConfig,
+) -> Result<String, GateError>
+where
+    P: GateCodegenLeaf,
+    O: PolicyCodegenOutcome,
+    NodeStorage: AsRef<[GateNode<P>]>,
+    RuleStorage: AsRef<[PolicyRule<O>]>,
+{
+    let nodes: &[GateNode<P>] = policy.nodes();
+    let rules: &[PolicyRule<O>] = policy.rules();
+    let mut output: String = String::new();
 
     if rules.is_empty() {
-        append_policy_fallback(&mut output, policy.fallback())?;
+        let signature: PolicySignature<'_> = PolicySignature {
+            visibility: config.visibility,
+            fn_name,
+            input_ident,
+            input_type,
+            outcome_type,
+            unused_input: true,
+        };
+        append_fn_signature(&mut output, &signature, config.max_bytes)?;
+        append_policy_fallback(&mut output, policy.fallback(), config.max_bytes)?;
         return Ok(output);
     }
     if nodes.is_empty() {
@@ -204,6 +390,17 @@ where
 
     let limit_len: usize = policy_prefix_len(nodes.len(), rules)?;
     let info: ReachabilityInfo = compute_policy_reachability(nodes, rules, limit_len)?;
+    let has_reachable_leaf: bool = has_any_reachable_leaf(nodes, &info)?;
+    let signature: PolicySignature<'_> = PolicySignature {
+        visibility: config.visibility,
+        fn_name,
+        input_ident,
+        input_type,
+        outcome_type,
+        unused_input: !has_reachable_leaf,
+    };
+    append_fn_signature(&mut output, &signature, config.max_bytes)?;
+
     let rendered: Vec<Option<String>> = render_reachable_nodes(
         nodes,
         limit_len,
@@ -211,13 +408,14 @@ where
         input_ident,
         &mut output,
         BindingStyle::FunctionBody,
+        config,
     )?;
 
     for rule in rules {
-        append_policy_rule(&mut output, rule, &rendered)?;
+        append_policy_rule(&mut output, rule, &rendered, config.max_bytes)?;
     }
 
-    append_policy_fallback(&mut output, policy.fallback())?;
+    append_policy_fallback(&mut output, policy.fallback(), config.max_bytes)?;
     Ok(output)
 }
 
@@ -254,15 +452,17 @@ fn policy_prefix_len<Outcome>(
     checked_prefix_len(node_count, max_root_raw)
 }
 
-/// Allocates zeroed reachability and in-degree tables of length `limit_len`.
+/// Allocates zeroed reachability, unconditional-spine, and in-degree tables of length `limit_len`.
 fn init_reachability(limit_len: usize) -> ReachabilityInfo {
     let mut reachable: Vec<bool> = Vec::new();
     reachable.resize(limit_len, false);
+    let mut unconditional: Vec<bool> = Vec::new();
+    unconditional.resize(limit_len, false);
     let in_degree: Vec<u32> = alloc::vec![0_u32; limit_len];
-    ReachabilityInfo { reachable, in_degree }
+    ReachabilityInfo { reachable, unconditional, in_degree }
 }
 
-/// Computes reachability and exact in-degrees from a single gate root.
+/// Computes reachability, unconditional entry-spine flags, and exact in-degrees from a single gate root.
 fn compute_gate_reachability<Leaf>(
     nodes: &[GateNode<Leaf>],
     root: NodeIndex,
@@ -279,10 +479,11 @@ fn compute_gate_reachability<Leaf>(
         None,
     )?;
     propagate_reachability(nodes, &mut info, &mut stack)?;
+    mark_left_spine(nodes, root, &mut info.unconditional)?;
     Ok(info)
 }
 
-/// Computes reachability and exact in-degrees across all policy rule roots.
+/// Computes reachability, unconditional entry-spine flags, and exact in-degrees across all policy rule roots.
 fn compute_policy_reachability<Leaf, Outcome>(
     nodes: &[GateNode<Leaf>],
     rules: &[PolicyRule<Outcome>],
@@ -301,7 +502,42 @@ fn compute_policy_reachability<Leaf, Outcome>(
         )?;
     }
     propagate_reachability(nodes, &mut info, &mut stack)?;
+    if let Some(first_rule) = rules.first() {
+        mark_left_spine(nodes, first_rule.gate_root, &mut info.unconditional)?;
+    }
     Ok(info)
+}
+
+/// Iteratively marks nodes along the strict left-evaluation spine from `root` as unconditionally evaluated.
+fn mark_left_spine<Leaf>(
+    nodes: &[GateNode<Leaf>],
+    root: NodeIndex,
+    unconditional: &mut [bool],
+) -> Result<(), GateError> {
+    let mut current: Option<NodeIndex> = Some(root);
+    while let Some(node_index) = current {
+        let index_usize: usize = usize_from_u32(node_index.get())?;
+        let flag_slot: &mut bool = unconditional
+            .get_mut(index_usize)
+            .ok_or(GateError::CountOverflow)?;
+        if *flag_slot {
+            break;
+        }
+        *flag_slot = true;
+        let node: &GateNode<Leaf> = nodes.get(index_usize).ok_or(GateError::CountOverflow)?;
+        current = match node {
+            GateNode::True | GateNode::False | GateNode::Leaf(_) => None,
+            GateNode::Not(child) => Some(*child),
+            GateNode::And(left, _right)
+            | GateNode::Or(left, _right)
+            | GateNode::Xor(left, _right)
+            | GateNode::Nand(left, _right)
+            | GateNode::Nor(left, _right)
+            | GateNode::Implies(left, _right)
+            | GateNode::Xnor(left, _right) => Some(*left),
+        };
+    }
+    Ok(())
 }
 
 /// Validates `target` against `bound_len`, increments `in_degree`, and queues unvisited nodes.
@@ -397,8 +633,53 @@ fn propagate_reachability<Leaf>(
     Ok(())
 }
 
-/// Returns `true` if any reachable compound node has `in_degree > 1`.
-fn has_any_shared_compound<Leaf>(
+/// Returns `true` when node at `index_usize` should be hoisted into a `let` binding.
+fn should_hoist_node<Leaf>(
+    node: &GateNode<Leaf>,
+    index_usize: usize,
+    info: &ReachabilityInfo,
+    hoist_shared_eagerly: bool,
+) -> Result<bool, GateError> {
+    let is_reachable: bool = *info
+        .reachable
+        .get(index_usize)
+        .ok_or(GateError::CountOverflow)?;
+    if !is_reachable || !is_compound_node(node) {
+        return Ok(false);
+    }
+    let degree: u32 = *info
+        .in_degree
+        .get(index_usize)
+        .ok_or(GateError::CountOverflow)?;
+    if degree <= 1 {
+        return Ok(false);
+    }
+    if hoist_shared_eagerly {
+        return Ok(true);
+    }
+    let is_unconditional: bool = *info
+        .unconditional
+        .get(index_usize)
+        .ok_or(GateError::CountOverflow)?;
+    Ok(is_unconditional)
+}
+
+/// Returns `true` if any reachable compound node will be hoisted into a `let` binding.
+fn has_any_hoisted_node<Leaf>(
+    nodes: &[GateNode<Leaf>],
+    info: &ReachabilityInfo,
+    hoist_shared_eagerly: bool,
+) -> Result<bool, GateError> {
+    for (index_usize, node) in nodes.iter().enumerate().take(info.reachable.len()) {
+        if should_hoist_node(node, index_usize, info, hoist_shared_eagerly)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Returns `true` if any reachable node in `info` is a [`GateNode::Leaf`].
+fn has_any_reachable_leaf<Leaf>(
     nodes: &[GateNode<Leaf>],
     info: &ReachabilityInfo,
 ) -> Result<bool, GateError> {
@@ -406,15 +687,8 @@ fn has_any_shared_compound<Leaf>(
         if !*is_reachable {
             continue;
         }
-        let degree: u32 = *info
-            .in_degree
-            .get(index_usize)
-            .ok_or(GateError::CountOverflow)?;
-        if degree <= 1 {
-            continue;
-        }
         let node: &GateNode<Leaf> = nodes.get(index_usize).ok_or(GateError::CountOverflow)?;
-        if is_compound_node(node) {
+        if matches!(node, GateNode::Leaf(_)) {
             return Ok(true);
         }
     }
@@ -436,7 +710,7 @@ fn is_compound_node<Leaf>(node: &GateNode<Leaf>) -> bool {
     }
 }
 
-/// Iteratively renders reachable nodes in `0..limit_len` and emits bindings for shared nodes.
+/// Iteratively renders reachable nodes in `0..limit_len` and emits bindings for hoisted nodes.
 fn render_reachable_nodes<Leaf>(
     nodes: &[GateNode<Leaf>],
     limit_len: usize,
@@ -444,6 +718,7 @@ fn render_reachable_nodes<Leaf>(
     input_ident: &str,
     output: &mut String,
     binding_style: BindingStyle,
+    config: CodegenConfig,
 ) -> Result<Vec<Option<String>>, GateError>
 where
     Leaf: GateCodegenLeaf,
@@ -462,21 +737,20 @@ where
         }
 
         let node_index_u32: u32 = u32_from_usize(index_usize)?;
-        let node_expr: String = render_single_node(
-            nodes,
-            node,
-            node_index_u32,
-            &rendered,
-            input_ident,
-            output.len(),
-        )?;
-        let degree: u32 = *info
-            .in_degree
-            .get(index_usize)
-            .ok_or(GateError::CountOverflow)?;
-        if degree > 1 && is_compound_node(node) {
-            let binding_ident: String =
-                emit_shared_binding(output, node_index_u32, node_expr.as_str(), binding_style)?;
+        let budget: CodegenBudget =
+            CodegenBudget { output_bytes: output.len(), max_bytes: config.max_bytes };
+        let node_expr: String =
+            render_single_node(nodes, node, node_index_u32, &rendered, input_ident, budget)?;
+        let hoist_this_node: bool =
+            should_hoist_node(node, index_usize, info, config.hoist_shared_eagerly)?;
+        if hoist_this_node {
+            let binding_ident: String = emit_shared_binding(
+                output,
+                node_index_u32,
+                node_expr.as_str(),
+                binding_style,
+                config.max_bytes,
+            )?;
             rendered.push(Some(binding_ident));
             continue;
         }
@@ -493,6 +767,7 @@ fn emit_shared_binding(
     node_index: u32,
     node_expr: &str,
     binding_style: BindingStyle,
+    max_bytes: usize,
 ) -> Result<String, GateError> {
     let prefix: &str = match binding_style {
         BindingStyle::None => return Err(GateError::InternalInvariant),
@@ -511,11 +786,11 @@ fn emit_shared_binding(
     }
 
     let stripped_expr: &str = strip_one_outer_paren_pair(node_expr);
-    append_bounded_str(output, prefix)?;
-    append_bounded_str(output, binding_name.as_str())?;
-    append_bounded_str(output, ": bool = ")?;
-    append_bounded_str(output, stripped_expr)?;
-    append_bounded_str(output, suffix)?;
+    append_bounded_str(output, prefix, max_bytes)?;
+    append_bounded_str(output, binding_name.as_str(), max_bytes)?;
+    append_bounded_str(output, ": bool = ", max_bytes)?;
+    append_bounded_str(output, stripped_expr, max_bytes)?;
+    append_bounded_str(output, suffix, max_bytes)?;
     Ok(binding_name)
 }
 
@@ -526,18 +801,20 @@ fn render_single_node<Leaf>(
     node_index: u32,
     rendered: &[Option<String>],
     input_ident: &str,
-    output_bytes: usize,
+    budget: CodegenBudget,
 ) -> Result<String, GateError>
 where
     Leaf: GateCodegenLeaf,
 {
     match node {
         GateNode::True => {
-            let _budget: usize = check_codegen_budget(output_bytes, 4)?;
+            let _next_bytes: usize =
+                check_codegen_budget(budget.output_bytes, 4, budget.max_bytes)?;
             Ok(String::from("true"))
         }
         GateNode::False => {
-            let _budget: usize = check_codegen_budget(output_bytes, 5)?;
+            let _next_bytes: usize =
+                check_codegen_budget(budget.output_bytes, 5, budget.max_bytes)?;
             Ok(String::from("false"))
         }
         GateNode::Leaf(leaf) => {
@@ -545,12 +822,18 @@ where
             if leaf.emit_expr(input_ident, &mut leaf_buffer).is_err() {
                 return Err(GateError::CodegenFormat);
             }
-            let _budget: usize = check_codegen_budget(output_bytes, leaf_buffer.len())?;
+            let _next_bytes: usize =
+                check_codegen_budget(budget.output_bytes, leaf_buffer.len(), budget.max_bytes)?;
             Ok(leaf_buffer)
         }
         GateNode::Not(child) => {
             let child_expr: &str = lookup_rendered(rendered, node_index, *child)?;
-            concat_parts_bounded(output_bytes, &["!(", child_expr, ")"])
+            let wrap_child: bool = is_leaf_needing_parens(nodes, *child, child_expr)?;
+            if wrap_child {
+                concat_parts_bounded(budget, &["!(", child_expr, ")"])
+            } else {
+                concat_parts_bounded(budget, &["!", child_expr])
+            }
         }
         GateNode::And(_, _)
         | GateNode::Or(_, _)
@@ -558,9 +841,7 @@ where
         | GateNode::Nand(_, _)
         | GateNode::Nor(_, _)
         | GateNode::Implies(_, _)
-        | GateNode::Xnor(_, _) => {
-            render_binary_op_node(nodes, node, node_index, rendered, output_bytes)
-        }
+        | GateNode::Xnor(_, _) => render_binary_op_node(nodes, node, node_index, rendered, budget),
     }
 }
 
@@ -570,41 +851,21 @@ fn render_binary_op_node<Leaf>(
     node: &GateNode<Leaf>,
     node_index: u32,
     rendered: &[Option<String>],
-    output_bytes: usize,
+    budget: CodegenBudget,
 ) -> Result<String, GateError> {
     let (left, right, template): (NodeIndex, NodeIndex, BinaryTemplate) = match node {
-        GateNode::And(left, right) => (*left, *right, BinaryTemplate::new("(", " && ", ")", true)),
-        GateNode::Or(left, right) => (*left, *right, BinaryTemplate::new("(", " || ", ")", true)),
-        GateNode::Xor(left, right) => (*left, *right, BinaryTemplate::new("(", " ^ ", ")", true)),
-        GateNode::Nand(left, right) => (
-            *left,
-            *right,
-            BinaryTemplate::new("(!(", " && ", "))", true),
-        ),
-        GateNode::Nor(left, right) => (
-            *left,
-            *right,
-            BinaryTemplate::new("(!(", " || ", "))", true),
-        ),
-        GateNode::Implies(left, right) => (
-            *left,
-            *right,
-            BinaryTemplate::new("(!(", ") || ", ")", false),
-        ),
-        GateNode::Xnor(left, right) => (*left, *right, BinaryTemplate::new("(", " == ", ")", true)),
+        GateNode::And(left, right) => (*left, *right, BinaryTemplate::new("(", " && ", ")")),
+        GateNode::Or(left, right) => (*left, *right, BinaryTemplate::new("(", " || ", ")")),
+        GateNode::Xor(left, right) => (*left, *right, BinaryTemplate::new("(", " ^ ", ")")),
+        GateNode::Nand(left, right) => (*left, *right, BinaryTemplate::new("!(", " && ", ")")),
+        GateNode::Nor(left, right) => (*left, *right, BinaryTemplate::new("!(", " || ", ")")),
+        GateNode::Implies(left, right) => (*left, *right, BinaryTemplate::new("(!", " || ", ")")),
+        GateNode::Xnor(left, right) => (*left, *right, BinaryTemplate::new("(", " == ", ")")),
         GateNode::True | GateNode::False | GateNode::Leaf(_) | GateNode::Not(_) => {
             return Err(GateError::InternalInvariant);
         }
     };
-    render_binary_node(
-        nodes,
-        rendered,
-        node_index,
-        left,
-        right,
-        template,
-        output_bytes,
-    )
+    render_binary_node(nodes, rendered, node_index, left, right, template, budget)
 }
 
 /// Resolves a preceding child node's rendered expression from `rendered`.
@@ -688,12 +949,11 @@ fn render_binary_node<Leaf>(
     left: NodeIndex,
     right: NodeIndex,
     template: BinaryTemplate,
-    output_bytes: usize,
+    budget: CodegenBudget,
 ) -> Result<String, GateError> {
     let left_expr: &str = lookup_rendered(rendered, parent_index, left)?;
     let right_expr: &str = lookup_rendered(rendered, parent_index, right)?;
-    let wrap_left: bool =
-        template.wrap_left_leaf && is_leaf_needing_parens(nodes, left, left_expr)?;
+    let wrap_left: bool = is_leaf_needing_parens(nodes, left, left_expr)?;
     let wrap_right: bool = is_leaf_needing_parens(nodes, right, right_expr)?;
     let left_open: &str = if wrap_left {
         "("
@@ -716,7 +976,7 @@ fn render_binary_node<Leaf>(
         ""
     };
     concat_parts_bounded(
-        output_bytes,
+        budget,
         &[
             template.prefix,
             left_open,
@@ -849,14 +1109,18 @@ fn saturating_u32_from_usize(raw: usize) -> u32 {
     u32::try_from(raw).unwrap_or(u32::MAX)
 }
 
-/// Verifies that `base_bytes + additional_bytes` does not exceed [`DEFAULT_MAX_CODEGEN_BYTES`].
-fn check_codegen_budget(base_bytes: usize, additional_bytes: usize) -> Result<usize, GateError> {
-    let max_expanded: u32 = u32_from_usize(DEFAULT_MAX_CODEGEN_BYTES)?;
+/// Verifies that `base_bytes + additional_bytes` does not exceed `max_bytes`.
+fn check_codegen_budget(
+    base_bytes: usize,
+    additional_bytes: usize,
+    max_bytes: usize,
+) -> Result<usize, GateError> {
+    let max_expanded: u32 = saturating_u32_from_usize(max_bytes);
     let total_bytes: usize = match base_bytes.checked_add(additional_bytes) {
         Some(total) => total,
         None => return Err(GateError::ExpansionLimitExceeded { count: u32::MAX, max_expanded }),
     };
-    if total_bytes > DEFAULT_MAX_CODEGEN_BYTES {
+    if total_bytes > max_bytes {
         return Err(GateError::ExpansionLimitExceeded {
             count: saturating_u32_from_usize(total_bytes),
             max_expanded,
@@ -865,32 +1129,33 @@ fn check_codegen_budget(base_bytes: usize, additional_bytes: usize) -> Result<us
     Ok(total_bytes)
 }
 
-/// Appends `text` to `output` after verifying the [`DEFAULT_MAX_CODEGEN_BYTES`] budget.
-fn append_bounded_str(output: &mut String, text: &str) -> Result<(), GateError> {
-    let _next_len: usize = check_codegen_budget(output.len(), text.len())?;
+/// Appends `text` to `output` after verifying the configured `max_bytes` budget.
+fn append_bounded_str(output: &mut String, text: &str, max_bytes: usize) -> Result<(), GateError> {
+    let _next_len: usize = check_codegen_budget(output.len(), text.len(), max_bytes)?;
     output.push_str(text);
     Ok(())
 }
 
-/// Sums byte lengths across `parts` while enforcing [`DEFAULT_MAX_CODEGEN_BYTES`].
-fn checked_total_len_bounded(base_bytes: usize, parts: &[&str]) -> Result<usize, GateError> {
+/// Sums byte lengths across `parts` while enforcing `budget.max_bytes`.
+fn checked_total_len_bounded(budget: CodegenBudget, parts: &[&str]) -> Result<usize, GateError> {
     let mut parts_len: usize = 0;
     for part in parts {
         parts_len = match parts_len.checked_add(part.len()) {
             Some(next_len) => next_len,
             None => {
-                let max_expanded: u32 = u32_from_usize(DEFAULT_MAX_CODEGEN_BYTES)?;
+                let max_expanded: u32 = saturating_u32_from_usize(budget.max_bytes);
                 return Err(GateError::ExpansionLimitExceeded { count: u32::MAX, max_expanded });
             }
         };
-        let _budget: usize = check_codegen_budget(base_bytes, parts_len)?;
+        let _next_bytes: usize =
+            check_codegen_budget(budget.output_bytes, parts_len, budget.max_bytes)?;
     }
     Ok(parts_len)
 }
 
-/// Concatenates `parts` into a single pre-sized [`String`] within [`DEFAULT_MAX_CODEGEN_BYTES`].
-fn concat_parts_bounded(base_bytes: usize, parts: &[&str]) -> Result<String, GateError> {
-    let total_len: usize = checked_total_len_bounded(base_bytes, parts)?;
+/// Concatenates `parts` into a single pre-sized [`String`] within `budget.max_bytes`.
+fn concat_parts_bounded(budget: CodegenBudget, parts: &[&str]) -> Result<String, GateError> {
+    let total_len: usize = checked_total_len_bounded(budget, parts)?;
     let mut output: String = String::with_capacity(total_len);
     for part in parts {
         output.push_str(part);
@@ -901,24 +1166,26 @@ fn concat_parts_bounded(base_bytes: usize, parts: &[&str]) -> Result<String, Gat
 /// Appends the opening Rust function signature line for an emitted policy selector.
 fn append_fn_signature(
     output: &mut String,
-    fn_name: &str,
-    input_ident: &str,
-    input_type: &str,
-    outcome_type: &str,
-    unused_input: bool,
+    signature: &PolicySignature<'_>,
+    max_bytes: usize,
 ) -> Result<(), GateError> {
-    append_bounded_str(output, "pub fn ")?;
-    append_bounded_str(output, fn_name)?;
-    append_bounded_str(output, "(")?;
-    if unused_input && !input_ident.starts_with('_') {
-        append_bounded_str(output, "_")?;
+    let trimmed_visibility: &str = signature.visibility.trim();
+    if !trimmed_visibility.is_empty() {
+        append_bounded_str(output, trimmed_visibility, max_bytes)?;
+        append_bounded_str(output, " ", max_bytes)?;
     }
-    append_bounded_str(output, input_ident)?;
-    append_bounded_str(output, ": ")?;
-    append_bounded_str(output, input_type)?;
-    append_bounded_str(output, ") -> ")?;
-    append_bounded_str(output, outcome_type)?;
-    append_bounded_str(output, " {\n")
+    append_bounded_str(output, "fn ", max_bytes)?;
+    append_bounded_str(output, signature.fn_name, max_bytes)?;
+    append_bounded_str(output, "(", max_bytes)?;
+    if signature.unused_input && !signature.input_ident.starts_with('_') {
+        append_bounded_str(output, "_", max_bytes)?;
+    }
+    append_bounded_str(output, signature.input_ident, max_bytes)?;
+    append_bounded_str(output, ": ", max_bytes)?;
+    append_bounded_str(output, signature.input_type, max_bytes)?;
+    append_bounded_str(output, ") -> ", max_bytes)?;
+    append_bounded_str(output, signature.outcome_type, max_bytes)?;
+    append_bounded_str(output, " {\n", max_bytes)
 }
 
 /// Appends one flat early-return guard block for `rule` using its rendered expression.
@@ -926,6 +1193,7 @@ fn append_policy_rule<Outcome>(
     output: &mut String,
     rule: &PolicyRule<Outcome>,
     rendered: &[Option<String>],
+    max_bytes: usize,
 ) -> Result<(), GateError>
 where
     Outcome: PolicyCodegenOutcome,
@@ -942,25 +1210,29 @@ where
     };
     let condition: &str = strip_one_outer_paren_pair(rule_expr);
 
-    append_bounded_str(output, "    if ")?;
-    append_bounded_str(output, condition)?;
-    append_bounded_str(output, " {\n        return ")?;
+    append_bounded_str(output, "    if ", max_bytes)?;
+    append_bounded_str(output, condition, max_bytes)?;
+    append_bounded_str(output, " {\n        return ", max_bytes)?;
     if rule.outcome.emit_outcome(output).is_err() {
         return Err(GateError::CodegenFormat);
     }
-    let _after_outcome: usize = check_codegen_budget(output.len(), 0)?;
-    append_bounded_str(output, ";\n    }\n")
+    let _after_outcome: usize = check_codegen_budget(output.len(), 0, max_bytes)?;
+    append_bounded_str(output, ";\n    }\n", max_bytes)
 }
 
 /// Appends the mandatory explicit fallback outcome and closing brace.
-fn append_policy_fallback<Outcome>(output: &mut String, fallback: &Outcome) -> Result<(), GateError>
+fn append_policy_fallback<Outcome>(
+    output: &mut String,
+    fallback: &Outcome,
+    max_bytes: usize,
+) -> Result<(), GateError>
 where
     Outcome: PolicyCodegenOutcome,
 {
-    append_bounded_str(output, "    ")?;
+    append_bounded_str(output, "    ", max_bytes)?;
     if fallback.emit_outcome(output).is_err() {
         return Err(GateError::CodegenFormat);
     }
-    let _after_fallback: usize = check_codegen_budget(output.len(), 0)?;
-    append_bounded_str(output, "\n}")
+    let _after_fallback: usize = check_codegen_budget(output.len(), 0, max_bytes)?;
+    append_bounded_str(output, "\n}", max_bytes)
 }

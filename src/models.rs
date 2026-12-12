@@ -16,10 +16,17 @@ pub const DEFAULT_MAX_RULES: u32 = 1024;
 pub const DEFAULT_MAX_SERIALIZED_NODES: u32 = 8192;
 
 /// Default maximum emitted byte length permitted during Rust source code generation.
+#[cfg(feature = "codegen")]
 pub const DEFAULT_MAX_CODEGEN_BYTES: usize = 262_144;
 
 /// Fixed call-stack frame capacity used by the zero-allocation fast evaluator.
 pub const HARD_STACK_CAP: usize = 64;
+
+/// Fixed bottom-up depth-table capacity used by runtime `#![no_std]` (no-`alloc`) validation.
+pub const NO_ALLOC_VALIDATION_CAP: usize = 1024;
+
+/// Fixed bottom-up depth-table capacity used by compile-time `const fn` validation.
+pub const CONST_VALIDATION_CAP: usize = 512;
 
 /// Zero-based topological index into a flat [`GateNode`] arena.
 ///
@@ -119,22 +126,27 @@ pub enum GateNode<P> {
 }
 
 /// Structural safety bounds checked once during arena construction or deserialization.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[expect(
+    clippy::struct_field_names,
+    reason = "Public limit fields intentionally share the max_ bound prefix."
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValidationLimits {
     /// Maximum permitted tree depth from root to any leaf.
     pub max_depth: u16,
     /// Maximum permitted number of nodes in one arena.
     pub max_nodes: u32,
     /// Maximum permitted number of rules in one policy.
-    pub rule_limit: u32,
+    pub max_rules: u32,
 }
 
 impl ValidationLimits {
-    /// Default bounds (`max_depth = 64`, `max_nodes = 4096`, `rule_limit = 1024`).
+    /// Default bounds (`max_depth = 64`, `max_nodes = 4096`, `max_rules = 1024`).
     pub const DEFAULT: Self = Self {
         max_depth: DEFAULT_MAX_DEPTH,
         max_nodes: DEFAULT_MAX_NODES,
-        rule_limit: DEFAULT_MAX_RULES,
+        max_rules: DEFAULT_MAX_RULES,
     };
 
     /// Creates custom validation limits using [`DEFAULT_MAX_RULES`] for policy rule bounds.
@@ -150,7 +162,39 @@ impl ValidationLimits {
     #[inline]
     #[must_use]
     pub const fn new(max_depth: u16, max_nodes: u32) -> Self {
-        Self { max_depth, max_nodes, rule_limit: DEFAULT_MAX_RULES }
+        Self { max_depth, max_nodes, max_rules: DEFAULT_MAX_RULES }
+    }
+
+    /// Returns a copy of these limits with an explicit tree depth bound.
+    ///
+    /// # Parameters
+    ///
+    /// - `max_depth`: maximum permitted tree depth from root to any leaf.
+    ///
+    /// # Returns
+    ///
+    /// A [`ValidationLimits`] value preserving `max_nodes` and `max_rules` with `max_depth`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_depth(mut self, max_depth: u16) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Returns a copy of these limits with an explicit arena node count bound.
+    ///
+    /// # Parameters
+    ///
+    /// - `max_nodes`: maximum permitted number of nodes in one arena.
+    ///
+    /// # Returns
+    ///
+    /// A [`ValidationLimits`] value preserving `max_depth` and `max_rules` with `max_nodes`.
+    #[inline]
+    #[must_use]
+    pub const fn with_max_nodes(mut self, max_nodes: u32) -> Self {
+        self.max_nodes = max_nodes;
+        self
     }
 
     /// Returns a copy of these limits with an explicit policy rule count bound.
@@ -164,8 +208,9 @@ impl ValidationLimits {
     /// A [`ValidationLimits`] value preserving `max_depth` and `max_nodes` with `max_rules`.
     #[inline]
     #[must_use]
-    pub const fn with_max_rules(self, max_rules: u32) -> Self {
-        Self { max_depth: self.max_depth, max_nodes: self.max_nodes, rule_limit: max_rules }
+    pub const fn with_max_rules(mut self, max_rules: u32) -> Self {
+        self.max_rules = max_rules;
+        self
     }
 }
 
@@ -178,7 +223,7 @@ impl Default for ValidationLimits {
 
 /// Typed failures returned by arena validation, builder checks, and `const` evaluation.
 #[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum GateError {
     /// Arena contained zero nodes.
     EmptyArena,
@@ -224,6 +269,13 @@ pub enum GateError {
         /// Available stack frame capacity provided by the caller.
         capacity: u16,
     },
+    /// Fixed bottom-up DP validation table was smaller than the arena prefix being validated.
+    ValidationTableCapacityExceeded {
+        /// Number of nodes required in the validation depth table.
+        required_nodes: u32,
+        /// Fixed stack table capacity available in this validation mode.
+        capacity: u32,
+    },
     /// A `LeafId` exceeded the length of the supplied `const` boolean slice.
     MissingLeafBit {
         /// Leaf identifier that was out of bounds.
@@ -246,71 +298,112 @@ pub enum GateError {
     InternalInvariant,
 }
 
-impl fmt::Display for GateError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::EmptyArena => formatter.write_str("gate arena cannot be empty"),
-            Self::NodeLimitExceeded { count, max_nodes } => {
-                write!(
-                    formatter,
-                    "gate arena node count {count} exceeds limit {max_nodes}"
-                )
-            }
-            Self::RuleLimitExceeded { count, max_rules } => {
-                write!(
-                    formatter,
-                    "policy rule count {count} exceeds limit {max_rules}"
-                )
-            }
-            Self::DepthLimitExceeded { depth, max_depth } => {
-                write!(
-                    formatter,
-                    "gate arena depth {depth} exceeds limit {max_depth}"
-                )
-            }
-            Self::InvalidChildIndex { node_index, child_index } => {
-                write!(
-                    formatter,
-                    "gate node {node_index} references non-preceding child {child_index}"
-                )
-            }
-            Self::InvalidRootIndex { root_index, node_count } => {
-                write!(
-                    formatter,
-                    "gate root index {root_index} is out of bounds for {node_count} nodes"
-                )
-            }
-            Self::StackCapacityExceeded { required_depth, capacity } => {
-                write!(
-                    formatter,
-                    "evaluation stack capacity {capacity} is smaller than required depth {required_depth}"
-                )
-            }
-            Self::MissingLeafBit { leaf_id, bit_count } => {
-                write!(
-                    formatter,
-                    "const leaf id {leaf_id} is out of bounds for {bit_count} leaf values"
-                )
-            }
-            Self::CountOverflow => formatter.write_str("gate arena count overflowed"),
-            Self::CodegenFormat => formatter.write_str("failed to format generated gate source"),
-            Self::ExpansionLimitExceeded { count, max_expanded } => {
-                write!(
-                    formatter,
-                    "expanded gate node count {count} exceeds limit {max_expanded}"
-                )
+impl GateError {
+    /// Formats static-message and bound-exceeded variants for [`fmt::Display`].
+    fn fmt_bounds_or_static(self, formatter: &mut fmt::Formatter<'_>) -> Option<fmt::Result> {
+        match self {
+            Self::EmptyArena => Some(formatter.write_str("gate arena cannot be empty")),
+            Self::CountOverflow => Some(formatter.write_str("gate arena count overflowed")),
+            Self::CodegenFormat => {
+                Some(formatter.write_str("failed to format generated gate source"))
             }
             Self::InternalInvariant => {
-                formatter.write_str("internal gate evaluator invariant failed")
+                Some(formatter.write_str("internal gate evaluator invariant failed"))
             }
+            Self::NodeLimitExceeded { count, max_nodes } => Some(write!(
+                formatter,
+                "gate arena node count {count} exceeds limit {max_nodes}"
+            )),
+            Self::RuleLimitExceeded { count, max_rules } => Some(write!(
+                formatter,
+                "policy rule count {count} exceeds limit {max_rules}"
+            )),
+            Self::DepthLimitExceeded { depth, max_depth } => Some(write!(
+                formatter,
+                "gate arena depth {depth} exceeds limit {max_depth}"
+            )),
+            Self::ExpansionLimitExceeded { count, max_expanded } => Some(write!(
+                formatter,
+                "expanded gate node count {count} exceeds limit {max_expanded}"
+            )),
+            Self::InvalidChildIndex { .. }
+            | Self::InvalidRootIndex { .. }
+            | Self::StackCapacityExceeded { .. }
+            | Self::ValidationTableCapacityExceeded { .. }
+            | Self::MissingLeafBit { .. } => None,
+        }
+    }
+}
+
+impl fmt::Display for GateError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(result) = self.fmt_bounds_or_static(formatter) {
+            return result;
+        }
+        match *self {
+            Self::InvalidChildIndex { node_index, child_index } => write!(
+                formatter,
+                "gate node {node_index} references non-preceding child {child_index}"
+            ),
+            Self::InvalidRootIndex { root_index, node_count } => write!(
+                formatter,
+                "gate root index {root_index} is out of bounds for {node_count} nodes"
+            ),
+            Self::StackCapacityExceeded { required_depth, capacity } => write!(
+                formatter,
+                "evaluation stack capacity {capacity} is smaller than required depth {required_depth}"
+            ),
+            Self::ValidationTableCapacityExceeded { required_nodes, capacity } => write!(
+                formatter,
+                "validation table capacity {capacity} is smaller than required nodes {required_nodes}"
+            ),
+            Self::MissingLeafBit { leaf_id, bit_count } => write!(
+                formatter,
+                "const leaf id {leaf_id} is out of bounds for {bit_count} leaf values"
+            ),
+            Self::EmptyArena
+            | Self::NodeLimitExceeded { .. }
+            | Self::RuleLimitExceeded { .. }
+            | Self::DepthLimitExceeded { .. }
+            | Self::CountOverflow
+            | Self::CodegenFormat
+            | Self::ExpansionLimitExceeded { .. }
+            | Self::InternalInvariant => Ok(()),
         }
     }
 }
 
 impl Error for GateError {}
 
+/// One ordered rule pairing a gate root inside a shared arena with a typed outcome `O`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PolicyRule<O> {
+    /// Root [`NodeIndex`] of this rule's condition inside the policy's shared arena.
+    pub gate_root: NodeIndex,
+    /// Typed outcome returned when this rule's gate evaluates to `true`.
+    pub outcome: O,
+}
+
+impl<O> PolicyRule<O> {
+    /// Creates a new policy rule.
+    ///
+    /// # Parameters
+    ///
+    /// - `gate_root`: root [`NodeIndex`] of the condition gate.
+    /// - `outcome`: typed outcome value selected when the gate matches.
+    ///
+    /// # Returns
+    ///
+    /// A [`PolicyRule`] binding `gate_root` to `outcome`.
+    #[inline]
+    #[must_use]
+    pub const fn new(gate_root: NodeIndex, outcome: O) -> Self {
+        Self { gate_root, outcome }
+    }
+}
+
 /// Identifies whether a [`crate::Policy`] selection matched a rule or fell back explicitly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SelectionSource {
     /// Rule at the given zero-based index matched first.
     Rule(usize),
@@ -351,22 +444,63 @@ impl EvalFrame {
     pub const EMPTY: Self = Self { node_index: NodeIndex::new(0), stage: EvalStage::Enter };
 }
 
+impl Default for EvalFrame {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
 /// Classification of one recorded node event in an evaluation trace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TraceEventKind {
     /// The node was evaluated normally.
     Evaluated,
     /// The node produced a short-circuited result and skipped its right operand.
     ShortCircuited,
+    /// A policy rule root finished evaluating.
+    RuleEvaluated,
 }
 
 /// One node-level diagnostic record emitted to a [`crate::TraceSink`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TraceEvent {
     /// Arena index of the node that produced this event.
     pub node_index: NodeIndex,
     /// Boolean result produced at this node.
     pub outcome: bool,
-    /// Whether this node evaluated normally or short-circuited its right child.
+    /// Whether this node evaluated normally, short-circuited, or closed a policy rule.
     pub kind: TraceEventKind,
+}
+
+impl TraceEvent {
+    /// Empty placeholder trace event used to initialize fixed caller trace buffers.
+    pub const EMPTY: Self =
+        Self { node_index: NodeIndex::new(0), outcome: false, kind: TraceEventKind::Evaluated };
+
+    /// Creates a new [`TraceEvent`].
+    ///
+    /// # Parameters
+    ///
+    /// - `node_index`: arena index of the node that produced this event.
+    /// - `outcome`: boolean result produced at this node.
+    /// - `kind`: classification of the recorded evaluation event.
+    ///
+    /// # Returns
+    ///
+    /// A [`TraceEvent`] capturing `node_index`, `outcome`, and `kind`.
+    #[inline]
+    #[must_use]
+    pub const fn new(node_index: NodeIndex, outcome: bool, kind: TraceEventKind) -> Self {
+        Self { node_index, outcome, kind }
+    }
+}
+
+impl Default for TraceEvent {
+    #[inline]
+    fn default() -> Self {
+        Self::EMPTY
+    }
 }

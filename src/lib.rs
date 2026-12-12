@@ -2,8 +2,23 @@
 //!
 //! `gate-policy` separates domain leaf predicates (`match` over consumer enums) from
 //! boolean gate composition ([`Gate`]) and ordered outcome selection ([`Policy`]) with a
-//! mandatory explicit fallback. All validation, evaluation, simplification, serialization,
-//! and source generation paths are strictly iterative (zero recursion) and forbid `unsafe`.
+//! mandatory explicit fallback. Every public type and entry point is re-exported flat at
+//! the crate root, and `unsafe` is forbidden crate-wide.
+//!
+//! ## Execution Model and Safety Bounds
+//!
+//! - Validation, evaluation, simplification, compact `serde` encoding, and Rust source
+//!   generation are strictly iterative (zero recursion).
+//! - Human-readable nested `serde` serialization and deserialization (`serde` feature)
+//!   use depth-bounded recursion enforced by [`ValidationLimits`] and [`HARD_STACK_CAP`].
+//! - Runtime `#![no_std]` (no-`alloc`) depth validation uses a fixed stack table capped at
+//!   [`NO_ALLOC_VALIDATION_CAP`] nodes; compile-time `const fn` validation is capped at
+//!   [`CONST_VALIDATION_CAP`] nodes. Exceeding either cap returns
+//!   [`GateError::ValidationTableCapacityExceeded`].
+//! - Customize structural bounds fluently with [`ValidationLimits::DEFAULT`],
+//!   [`ValidationLimits::with_max_depth`], [`ValidationLimits::with_max_nodes`], and
+//!   [`ValidationLimits::with_max_rules`]. Capture `#![no_std]` evaluation traces without
+//!   heap allocation via [`FixedTraceSink`] or [`SliceTraceSink`].
 //!
 //! ## Core `no_std` Example
 //!
@@ -88,48 +103,72 @@
 #[cfg(feature = "alloc")]
 extern crate alloc;
 
-pub mod arena;
+mod arena;
 #[cfg(feature = "alloc")]
-pub mod builder;
+mod builder;
 #[cfg(feature = "codegen")]
-pub mod codegen;
-pub mod const_eval;
-pub mod eval;
-pub mod macros;
-pub mod models;
-pub mod policy;
+mod codegen;
+mod const_eval;
+mod eval;
+mod macros;
+mod models;
+mod policy;
 #[cfg(feature = "serde")]
-pub mod serde_compact;
+mod serde_compact;
 #[cfg(feature = "serde")]
-pub mod serde_nested;
+mod serde_nested;
 #[cfg(feature = "alloc")]
-pub mod simplify;
-pub mod trace;
+mod simplify;
+mod trace;
+
+/// Internal macro support re-exports; not part of the public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::const_eval::evaluate_const_nodes;
+    pub use crate::macros::{MacroEvalFrame, const_init_eval, const_next_leaf};
+}
 
 #[cfg(feature = "alloc")]
 pub use crate::arena::OwnedGate;
-pub use crate::arena::{ConstGate, Gate, GateRef};
+pub use crate::arena::{ConstGate, Gate, GateRef, validate_nodes, validate_nodes_with_limits};
 #[cfg(feature = "alloc")]
 pub use crate::builder::GateBuilder;
 #[cfg(feature = "codegen")]
-pub use crate::codegen::{GateCodegenLeaf, PolicyCodegenOutcome, emit_gate_expr, emit_policy_fn};
-pub use crate::models::{
-    DEFAULT_MAX_CODEGEN_BYTES, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, DEFAULT_MAX_RULES,
-    DEFAULT_MAX_SERIALIZED_NODES, EvalFrame, GateError, GateNode, HARD_STACK_CAP, LeafId,
-    NodeIndex, SelectionSource, TraceEvent, TraceEventKind, ValidationLimits,
+pub use crate::codegen::{
+    CodegenConfig, GateCodegenLeaf, PolicyCodegenOutcome, emit_gate_expr,
+    emit_gate_expr_with_config, emit_policy_fn, emit_policy_fn_with_config,
 };
-pub use crate::policy::{ConstPolicy, Policy, PolicyRef, PolicyRule};
+pub use crate::const_eval::{
+    evaluate_const_nodes, validate_nodes_const, validate_nodes_const_with_limits,
+};
+#[cfg(feature = "codegen")]
+pub use crate::models::DEFAULT_MAX_CODEGEN_BYTES;
+pub use crate::models::{
+    CONST_VALIDATION_CAP, DEFAULT_MAX_DEPTH, DEFAULT_MAX_NODES, DEFAULT_MAX_RULES,
+    DEFAULT_MAX_SERIALIZED_NODES, EvalFrame, GateError, GateNode, HARD_STACK_CAP, LeafId,
+    NO_ALLOC_VALIDATION_CAP, NodeIndex, PolicyRule, SelectionSource, TraceEvent, TraceEventKind,
+    ValidationLimits,
+};
+pub use crate::policy::{ConstPolicy, Policy, PolicyRef};
 #[cfg(feature = "alloc")]
 pub use crate::policy::{OwnedPolicy, PolicyBuilder};
 #[cfg(feature = "serde")]
-pub use crate::serde_compact::{CompactGate, CompactPolicy};
+pub use crate::serde_compact::{
+    CompactDecodeError, CompactGate, CompactPolicy, serialize_compact_gate,
+    serialize_compact_policy,
+};
 #[cfg(all(feature = "serde", feature = "alloc"))]
 pub use crate::serde_compact::{
+    decode_compact_gate_with_limits, decode_compact_policy_with_limits,
     deserialize_compact_gate_with_limits, deserialize_compact_policy_with_limits,
+};
+#[cfg(all(feature = "serde", feature = "alloc"))]
+pub use crate::serde_nested::{
+    deserialize_nested_gate_with_limits, deserialize_nested_policy_with_limits,
 };
 #[cfg(feature = "alloc")]
 pub use crate::trace::VecTraceSink;
-pub use crate::trace::{SliceTraceSink, TraceSink};
+pub use crate::trace::{FixedTraceSink, SliceTraceSink, TraceSink};
 
 #[cfg(test)]
 use serde as _;

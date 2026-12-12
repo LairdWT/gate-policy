@@ -398,81 +398,181 @@ pub const fn const_next_leaf<'node, P>(
 /// Declares a `const fn` evaluator over a consumer's typed domain leaf enum `P`.
 ///
 /// Because stable Rust 1.95.0 does not support `const` trait methods, this macro generates
-/// a concrete iterative `const fn` that evaluates a [`crate::GateRef`] using an exhaustive
-/// consumer `match` expression.
+/// a concrete iterative `const fn` that evaluates a [`crate::GateRef`] or [`crate::ConstGate`]
+/// using an exhaustive consumer `match` expression.
+///
+/// Optional outer attributes (including doc comments) may precede the function signature so
+/// `pub const fn` evaluators satisfy `#![deny(missing_docs)]`.
 #[macro_export]
 macro_rules! define_const_gate_evaluator {
     (
+        $(#[$meta:meta])*
         $vis:vis const fn $fn_name:ident(
-            $gate_arg:ident : &$($gate_path:ident)::+<'_, $leaf_ty:ty>,
+            $gate_arg:ident : &$(::)? $($gate_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty>,
             $ctx_arg:ident : &$ctx_ty:ty $(,)?
-        ) -> Result<bool, $($err_path:ident)::+>
+        ) -> Result<bool, $(::)? $($err_path:ident)::+>
         where
             |$leaf_pat:ident| $leaf_expr:expr
     ) => {
+        $(#[$meta])*
         $vis const fn $fn_name(
-            $gate_arg: &$crate::GateRef<'_, $leaf_ty>,
+            $gate_arg: &$crate::GateRef<$arena_lt, $leaf_ty>,
             $ctx_arg: &$ctx_ty,
         ) -> Result<bool, $crate::GateError> {
-            let nodes: &[$crate::GateNode<$leaf_ty>] = $gate_arg.as_const_slice();
-            let mut stack: [$crate::macros::MacroEvalFrame; $crate::HARD_STACK_CAP] =
-                [$crate::macros::MacroEvalFrame::EMPTY; $crate::HARD_STACK_CAP];
-            let mut stack_len: usize = match $crate::macros::const_init_eval(
-                nodes,
-                $gate_arg.depth(),
-                $gate_arg.root(),
-                &mut stack,
-            ) {
-                Ok(initial_len) => initial_len,
-                Err(gate_error) => return Err(gate_error),
-            };
-            let mut child_result: Option<bool> = None;
-            while let Some(leaf_ref) = match $crate::macros::const_next_leaf(
-                nodes,
-                $gate_arg.depth(),
-                &mut stack,
-                &mut stack_len,
-                &mut child_result,
-            ) {
-                Ok(maybe_leaf) => maybe_leaf,
-                Err(gate_error) => return Err(gate_error),
-            } {
-                let leaf_result: bool = {
-                    let $leaf_pat: &$leaf_ty = leaf_ref;
-                    $leaf_expr
-                };
-                child_result = Some(leaf_result);
-            }
-            match child_result {
-                Some(final_value) => Ok(final_value),
-                None => Err($crate::GateError::InternalInvariant),
-            }
+            $crate::define_const_gate_evaluator!(
+                @eval_gate_ref
+                $gate_arg,
+                $leaf_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
         }
     };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime),+ $(,)?> (
+            $gate_arg:ident : &$($gate_ref_lt:lifetime)? $(::)? $($gate_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<bool, $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt),+>(
+            $gate_arg: &$($gate_ref_lt)? $crate::GateRef<$arena_lt, $leaf_ty>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
+        ) -> Result<bool, $crate::GateError> {
+            $crate::define_const_gate_evaluator!(
+                @eval_gate_ref
+                $gate_arg,
+                $leaf_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident(
+            $gate_arg:ident : &$(::)? $($gate_path:ident)::+<$leaf_ty:ty, $node_count:tt>,
+            $ctx_arg:ident : &$ctx_ty:ty $(,)?
+        ) -> Result<bool, $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name(
+            $gate_arg: &$crate::ConstGate<$leaf_ty, $node_count>,
+            $ctx_arg: &$ctx_ty,
+        ) -> Result<bool, $crate::GateError> {
+            let gate_ref_val: $crate::GateRef<'_, $leaf_ty> = $gate_arg.as_gate_ref_const();
+            $crate::define_const_gate_evaluator!(
+                @eval_gate_ref
+                &gate_ref_val,
+                $leaf_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<const $const_n:ident : usize $(,)?> (
+            $gate_arg:ident : &$(::)? $($gate_path:ident)::+<$leaf_ty:ty, $node_count:tt>,
+            $ctx_arg:ident : &$ctx_ty:ty $(,)?
+        ) -> Result<bool, $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name<const $const_n: usize>(
+            $gate_arg: &$crate::ConstGate<$leaf_ty, $node_count>,
+            $ctx_arg: &$ctx_ty,
+        ) -> Result<bool, $crate::GateError> {
+            let gate_ref_val: $crate::GateRef<'_, $leaf_ty> = $gate_arg.as_gate_ref_const();
+            $crate::define_const_gate_evaluator!(
+                @eval_gate_ref
+                &gate_ref_val,
+                $leaf_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
+        }
+    };
+    (
+        @eval_gate_ref
+        $gate_ref:expr,
+        $leaf_ty:ty,
+        $leaf_pat:ident,
+        $leaf_expr:expr
+    ) => {{
+        let gate_ref: &$crate::GateRef<'_, $leaf_ty> = $gate_ref;
+        let nodes: &[$crate::GateNode<$leaf_ty>] = gate_ref.as_const_slice();
+        let mut stack: [$crate::__private::MacroEvalFrame; $crate::HARD_STACK_CAP] =
+            [$crate::__private::MacroEvalFrame::EMPTY; $crate::HARD_STACK_CAP];
+        let mut stack_len: usize = match $crate::__private::const_init_eval(
+            nodes,
+            gate_ref.depth(),
+            gate_ref.root(),
+            &mut stack,
+        ) {
+            Ok(initial_len) => initial_len,
+            Err(gate_error) => return Err(gate_error),
+        };
+        let mut child_result: Option<bool> = None;
+        while let Some(leaf_ref) = match $crate::__private::const_next_leaf(
+            nodes,
+            gate_ref.depth(),
+            &mut stack,
+            &mut stack_len,
+            &mut child_result,
+        ) {
+            Ok(maybe_leaf) => maybe_leaf,
+            Err(gate_error) => return Err(gate_error),
+        } {
+            let leaf_result: bool = {
+                let $leaf_pat: &$leaf_ty = leaf_ref;
+                $leaf_expr
+            };
+            child_result = Some(leaf_result);
+        }
+        match child_result {
+            Some(final_value) => Ok(final_value),
+            None => Err($crate::GateError::InternalInvariant),
+        }
+    }};
 }
 
 /// Declares a `const fn` policy selector over a consumer's typed domain leaf enum `P` and outcome `O`.
 ///
 /// Because stable Rust 1.95.0 does not support `const` trait methods, this macro generates
-/// a concrete iterative `const fn` that evaluates a [`crate::PolicyRef`] in rule order using
-/// an exhaustive consumer `match` expression.
+/// a concrete iterative `const fn` that evaluates a [`crate::PolicyRef`] or
+/// [`crate::ConstPolicy`] in rule order using an exhaustive consumer `match` expression.
+///
+/// Optional outer attributes (including doc comments) may precede the function signature so
+/// `pub const fn` selectors satisfy `#![deny(missing_docs)]`.
 #[macro_export]
 macro_rules! define_const_policy_selector {
     (
-        $vis:vis const fn $fn_name:ident<$policy_lt:lifetime>(
-            $policy_arg:ident : &$policy_ref_lt:lifetime $($policy_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty, $outcome_ty:ty>,
-            $ctx_arg:ident : &$ctx_ty:ty $(,)?
-        ) -> Result<(&$ret_lt:lifetime $ret_outcome_ty:ty, $($source_path:ident)::+), $($err_path:ident)::+>
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime),+ $(,)?> (
+            $policy_arg:ident : &$($policy_ref_lt:lifetime)? $(::)? $($policy_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty, $outcome_ty:ty>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<(&$ret_lt:lifetime $ret_outcome_ty:ty, $(::)? $($source_path:ident)::+), $(::)? $($err_path:ident)::+>
         where
             |$leaf_pat:ident| $leaf_expr:expr
     ) => {
-        $vis const fn $fn_name<$policy_lt>(
-            $policy_arg: &$policy_ref_lt $crate::PolicyRef<$arena_lt, $leaf_ty, $outcome_ty>,
-            $ctx_arg: &$ctx_ty,
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt),+>(
+            $policy_arg: &$($policy_ref_lt)? $crate::PolicyRef<$arena_lt, $leaf_ty, $outcome_ty>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
         ) -> Result<(&$ret_lt $ret_outcome_ty, $crate::SelectionSource), $crate::GateError> {
             $crate::define_const_policy_selector!(
-                @select_with_source
-                $policy_arg,
+                @select_with_source_parts
+                $policy_arg.as_const_nodes(),
+                $policy_arg.as_const_rules(),
+                $policy_arg.fallback(),
+                $policy_arg.max_depth(),
                 $leaf_ty,
                 $outcome_ty,
                 $leaf_pat,
@@ -481,20 +581,25 @@ macro_rules! define_const_policy_selector {
         }
     };
     (
-        $vis:vis const fn $fn_name:ident<$policy_lt:lifetime>(
-            $policy_arg:ident : &$policy_ref_lt:lifetime $($policy_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty, $outcome_ty:ty>,
-            $ctx_arg:ident : &$ctx_ty:ty $(,)?
-        ) -> Result<&$ret_lt:lifetime $ret_outcome_ty:ty, $($err_path:ident)::+>
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime),+ $(,)?> (
+            $policy_arg:ident : &$($policy_ref_lt:lifetime)? $(::)? $($policy_path:ident)::+<$arena_lt:lifetime, $leaf_ty:ty, $outcome_ty:ty>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<&$ret_lt:lifetime $ret_outcome_ty:ty, $(::)? $($err_path:ident)::+>
         where
             |$leaf_pat:ident| $leaf_expr:expr
     ) => {
-        $vis const fn $fn_name<$policy_lt>(
-            $policy_arg: &$policy_ref_lt $crate::PolicyRef<$arena_lt, $leaf_ty, $outcome_ty>,
-            $ctx_arg: &$ctx_ty,
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt),+>(
+            $policy_arg: &$($policy_ref_lt)? $crate::PolicyRef<$arena_lt, $leaf_ty, $outcome_ty>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
         ) -> Result<&$ret_lt $ret_outcome_ty, $crate::GateError> {
             match $crate::define_const_policy_selector!(
-                @select_with_source
-                $policy_arg,
+                @select_with_source_parts
+                $policy_arg.as_const_nodes(),
+                $policy_arg.as_const_rules(),
+                $policy_arg.fallback(),
+                $policy_arg.max_depth(),
                 $leaf_ty,
                 $outcome_ty,
                 $leaf_pat,
@@ -506,23 +611,147 @@ macro_rules! define_const_policy_selector {
         }
     };
     (
-        @select_with_source
-        $policy_arg:ident,
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime),+ $(,)?> (
+            $policy_arg:ident : &$($policy_ref_lt:lifetime)? $(::)? $($policy_path:ident)::+<$leaf_ty:ty, $outcome_ty:ty, $node_count:tt, $rule_count:tt>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<(&$ret_lt:lifetime $ret_outcome_ty:ty, $(::)? $($source_path:ident)::+), $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt),+>(
+            $policy_arg: &$($policy_ref_lt)? $crate::ConstPolicy<$leaf_ty, $outcome_ty, $node_count, $rule_count>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
+        ) -> Result<(&$ret_lt $ret_outcome_ty, $crate::SelectionSource), $crate::GateError> {
+            let policy_ref: $crate::PolicyRef<'_, $leaf_ty, $outcome_ty> =
+                $policy_arg.as_policy_ref_const();
+            $crate::define_const_policy_selector!(
+                @select_with_source_parts
+                policy_ref.as_const_nodes(),
+                policy_ref.as_const_rules(),
+                $policy_arg.fallback(),
+                $policy_arg.max_depth(),
+                $leaf_ty,
+                $outcome_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime),+ $(,)?> (
+            $policy_arg:ident : &$($policy_ref_lt:lifetime)? $(::)? $($policy_path:ident)::+<$leaf_ty:ty, $outcome_ty:ty, $node_count:tt, $rule_count:tt>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<&$ret_lt:lifetime $ret_outcome_ty:ty, $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt),+>(
+            $policy_arg: &$($policy_ref_lt)? $crate::ConstPolicy<$leaf_ty, $outcome_ty, $node_count, $rule_count>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
+        ) -> Result<&$ret_lt $ret_outcome_ty, $crate::GateError> {
+            let policy_ref: $crate::PolicyRef<'_, $leaf_ty, $outcome_ty> =
+                $policy_arg.as_policy_ref_const();
+            match $crate::define_const_policy_selector!(
+                @select_with_source_parts
+                policy_ref.as_const_nodes(),
+                policy_ref.as_const_rules(),
+                $policy_arg.fallback(),
+                $policy_arg.max_depth(),
+                $leaf_ty,
+                $outcome_ty,
+                $leaf_pat,
+                $leaf_expr
+            ) {
+                Ok((outcome, _selection_source)) => Ok(outcome),
+                Err(gate_error) => Err(gate_error),
+            }
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime,)+ const $const_n:ident : usize, const $const_r:ident : usize $(,)?> (
+            $policy_arg:ident : &$($policy_ref_lt:lifetime)? $(::)? $($policy_path:ident)::+<$leaf_ty:ty, $outcome_ty:ty, $node_count:tt, $rule_count:tt>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<(&$ret_lt:lifetime $ret_outcome_ty:ty, $(::)? $($source_path:ident)::+), $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt,)+ const $const_n: usize, const $const_r: usize>(
+            $policy_arg: &$($policy_ref_lt)? $crate::ConstPolicy<$leaf_ty, $outcome_ty, $node_count, $rule_count>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
+        ) -> Result<(&$ret_lt $ret_outcome_ty, $crate::SelectionSource), $crate::GateError> {
+            let policy_ref: $crate::PolicyRef<'_, $leaf_ty, $outcome_ty> =
+                $policy_arg.as_policy_ref_const();
+            $crate::define_const_policy_selector!(
+                @select_with_source_parts
+                policy_ref.as_const_nodes(),
+                policy_ref.as_const_rules(),
+                $policy_arg.fallback(),
+                $policy_arg.max_depth(),
+                $leaf_ty,
+                $outcome_ty,
+                $leaf_pat,
+                $leaf_expr
+            )
+        }
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const fn $fn_name:ident<$($fn_lt:lifetime,)+ const $const_n:ident : usize, const $const_r:ident : usize $(,)?> (
+            $policy_arg:ident : &$($policy_ref_lt:lifetime)? $(::)? $($policy_path:ident)::+<$leaf_ty:ty, $outcome_ty:ty, $node_count:tt, $rule_count:tt>,
+            $ctx_arg:ident : &$($ctx_lt:lifetime)? $ctx_ty:ty $(,)?
+        ) -> Result<&$ret_lt:lifetime $ret_outcome_ty:ty, $(::)? $($err_path:ident)::+>
+        where
+            |$leaf_pat:ident| $leaf_expr:expr
+    ) => {
+        $(#[$meta])*
+        $vis const fn $fn_name<$($fn_lt,)+ const $const_n: usize, const $const_r: usize>(
+            $policy_arg: &$($policy_ref_lt)? $crate::ConstPolicy<$leaf_ty, $outcome_ty, $node_count, $rule_count>,
+            $ctx_arg: &$($ctx_lt)? $ctx_ty,
+        ) -> Result<&$ret_lt $ret_outcome_ty, $crate::GateError> {
+            let policy_ref: $crate::PolicyRef<'_, $leaf_ty, $outcome_ty> =
+                $policy_arg.as_policy_ref_const();
+            match $crate::define_const_policy_selector!(
+                @select_with_source_parts
+                policy_ref.as_const_nodes(),
+                policy_ref.as_const_rules(),
+                $policy_arg.fallback(),
+                $policy_arg.max_depth(),
+                $leaf_ty,
+                $outcome_ty,
+                $leaf_pat,
+                $leaf_expr
+            ) {
+                Ok((outcome, _selection_source)) => Ok(outcome),
+                Err(gate_error) => Err(gate_error),
+            }
+        }
+    };
+    (
+        @select_with_source_parts
+        $nodes_expr:expr,
+        $rules_expr:expr,
+        $fallback_expr:expr,
+        $max_depth_expr:expr,
         $leaf_ty:ty,
         $outcome_ty:ty,
         $leaf_pat:ident,
         $leaf_expr:expr
     ) => {
         'select_policy: {
-            let nodes: &[$crate::GateNode<$leaf_ty>] = $policy_arg.as_const_nodes();
-            let max_depth: u16 = $policy_arg.max_depth();
-            let mut stack: [$crate::macros::MacroEvalFrame; $crate::HARD_STACK_CAP] =
-                [$crate::macros::MacroEvalFrame::EMPTY; $crate::HARD_STACK_CAP];
-            let mut remaining_rules: &[$crate::PolicyRule<$outcome_ty>] =
-                $policy_arg.as_const_rules();
+            let nodes: &[$crate::GateNode<$leaf_ty>] = $nodes_expr;
+            let max_depth: u16 = $max_depth_expr;
+            let mut stack: [$crate::__private::MacroEvalFrame; $crate::HARD_STACK_CAP] =
+                [$crate::__private::MacroEvalFrame::EMPTY; $crate::HARD_STACK_CAP];
+            let mut remaining_rules: &[$crate::PolicyRule<$outcome_ty>] = $rules_expr;
             let mut rule_index: usize = 0;
             while let Some((rule, tail_rules)) = remaining_rules.split_first() {
-                let mut stack_len: usize = match $crate::macros::const_init_eval(
+                let mut stack_len: usize = match $crate::__private::const_init_eval(
                     nodes,
                     max_depth,
                     rule.gate_root,
@@ -532,7 +761,7 @@ macro_rules! define_const_policy_selector {
                     Err(gate_error) => break 'select_policy Err(gate_error),
                 };
                 let mut child_result: Option<bool> = None;
-                while let Some(leaf_ref) = match $crate::macros::const_next_leaf(
+                while let Some(leaf_ref) = match $crate::__private::const_next_leaf(
                     nodes,
                     max_depth,
                     &mut stack,
@@ -564,7 +793,7 @@ macro_rules! define_const_policy_selector {
                 };
                 remaining_rules = tail_rules;
             }
-            Ok(($policy_arg.fallback(), $crate::SelectionSource::Fallback))
+            Ok(($fallback_expr, $crate::SelectionSource::Fallback))
         }
     };
 }
@@ -590,8 +819,1287 @@ macro_rules! const_assert_gate {
 macro_rules! const_assert_policy {
     ($actual:expr, $expected:pat $(,)?) => {
         const _: () = {
-            let is_expected: bool = matches!($actual, $expected);
-            assert!(is_expected);
+            let is_expected: u8 = match ($actual, 0_u8) {
+                ($expected, 0_u8) => 1_u8,
+                _ => 0_u8,
+            };
+            assert!(is_expected == 1_u8);
         };
+    };
+}
+
+/// Declares a compile-time validated `const` [`GateRef<'static, P>`](crate::GateRef) without manual node indexing.
+///
+/// Supports all 11 boolean operators (`true`, `false`, `leaf(expr)`, `not(a)`, `and(a, b)`,
+/// `or(a, b)`, `xor(a, b)`, `nand(a, b)`, `nor(a, b)`, `implies(a, b)`, `xnor(a, b)`) plus
+/// n-ary `all(a, b, ...)` and `any(a, b, ...)`.
+///
+/// The macro computes flat topological indices automatically and validates the arena at compile
+/// time via [`crate::GateRef::from_slice_const_checked`].
+///
+/// # Example
+///
+/// ```
+/// use gate_policy::{const_gate, GateError};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// enum Feature {
+///     SignedIn,
+///     Suspended,
+///     Admin,
+/// }
+///
+/// const_gate! {
+///     /// Allows access for active signed-in users or admins.
+///     pub const CAN_ENTER: Feature => any(
+///         all(leaf(Feature::SignedIn), not(leaf(Feature::Suspended))),
+///         leaf(Feature::Admin),
+///     );
+/// }
+///
+/// # fn main() -> Result<(), GateError> {
+/// assert!(CAN_ENTER.evaluate(|feature: &Feature| matches!(feature, Feature::SignedIn))?);
+/// assert!(!CAN_ENTER.evaluate(|feature: &Feature| matches!(
+///     feature,
+///     Feature::SignedIn | Feature::Suspended
+/// ))?);
+/// # Ok(())
+/// # }
+/// ```
+#[macro_export]
+macro_rules! const_gate {
+    (
+        $(#[$meta:meta])*
+        $vis:vis const $name:ident : $leaf_ty:ty => $($expr:tt)+
+    ) => {
+        $crate::const_gate!(
+            @strip_semi
+            header: [ [ $(#[$meta])* ] [ $vis ] $name [ $leaf_ty ] ]
+            expr: [ $($expr)+ ]
+        );
+    };
+    (
+        @strip_semi
+        header: $header:tt
+        expr: [ true $(;)? ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] ]
+            vals: []
+            nodes: []
+            ticks: []
+            cont: [ @finish_gate $header ]
+        );
+    };
+    (
+        @strip_semi
+        header: $header:tt
+        expr: [ false $(;)? ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] ]
+            vals: []
+            nodes: []
+            ticks: []
+            cont: [ @finish_gate $header ]
+        );
+    };
+    (
+        @strip_semi
+        header: $header:tt
+        expr: [ $op:ident ( $($args:tt)* ) $(;)? ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($args)* )] ]
+            vals: []
+            nodes: []
+            ticks: []
+            cont: [ @finish_gate $header ]
+        );
+    };
+    (
+        @strip_semi
+        header: $header:tt
+        expr: [ ( $($inner:tt)* ) $(;)? ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($inner)* )] ]
+            vals: []
+            nodes: []
+            ticks: []
+            cont: [ @finish_gate $header ]
+        );
+    };
+
+    // --- Work stack empty: invoke continuation ---
+    (
+        @eval
+        work: []
+        vals: [ [ $($root_ticks:tt)* ] ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: [ @finish_gate [ [ $(#[$meta:meta])* ] [ $vis:vis ] $name:ident [ $leaf_ty:ty ] ] ]
+    ) => {
+        $(#[$meta])*
+        $vis const $name: $crate::GateRef<'static, $leaf_ty> = {
+            const NODES: &[$crate::GateNode<$leaf_ty>] = &[
+                $( $nodes, )*
+            ];
+            $crate::GateRef::from_slice_const_checked(
+                NODES,
+                $crate::NodeIndex::new(0_u32 $( .saturating_add($root_ticks) )*),
+            )
+        };
+    };
+    (
+        @eval
+        work: []
+        vals: [ [ $($root_ticks:tt)* ] ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: [ @finish_policy_rule $header:tt [ $outcome:expr ] [ $($rules:tt)* ] [ $($rest_body:tt)* ] ]
+    ) => {
+        $crate::const_policy!(
+            @after_rule
+            header: $header
+            nodes: [ $($nodes,)* ]
+            ticks: [ $($ticks)* ]
+            rules: [ $($rules)* ( [ $($root_ticks)* ] , $outcome ) ]
+            body: [ $($rest_body)* ]
+        );
+    };
+
+    // --- Unwrap parenthesized expression ---
+    (
+        @eval
+        work: [ [eval ( $($inner:tt)* )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $($inner)*] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    // --- Nullary operators: true, false, leaf(expr) ---
+    (
+        @eval
+        work: [ [eval true] $($rest_work:tt)* ]
+        vals: [ $($vals:tt)* ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ $($rest_work)* ]
+            vals: [ [ $($ticks)* ] $($vals)* ]
+            nodes: [ $($nodes,)* $crate::GateNode::True, ]
+            ticks: [ $($ticks)* 1_u32 ]
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval false] $($rest_work:tt)* ]
+        vals: [ $($vals:tt)* ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ $($rest_work)* ]
+            vals: [ [ $($ticks)* ] $($vals)* ]
+            nodes: [ $($nodes,)* $crate::GateNode::False, ]
+            ticks: [ $($ticks)* 1_u32 ]
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval leaf ( $leaf_expr:expr $(,)? )] $($rest_work:tt)* ]
+        vals: [ $($vals:tt)* ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ $($rest_work)* ]
+            vals: [ [ $($ticks)* ] $($vals)* ]
+            nodes: [ $($nodes,)* $crate::GateNode::Leaf($leaf_expr), ]
+            ticks: [ $($ticks)* 1_u32 ]
+            cont: $cont
+        );
+    };
+
+    // --- Unary operator: not(a) ---
+    (
+        @eval
+        work: [ [eval not ( $($inner:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @strip_unary_comma
+            inner: [ $($inner)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @strip_unary_comma
+        inner: [ true $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] [emit_not] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @strip_unary_comma
+        inner: [ false $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] [emit_not] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @strip_unary_comma
+        inner: [ $op:ident ( $($args:tt)* ) $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($args)* )] [emit_not] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @strip_unary_comma
+        inner: [ ( $($grouped:tt)* ) $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($grouped)* )] [emit_not] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [emit_not] $($rest_work:tt)* ]
+        vals: [ [ $($child:tt)* ] $($rest_vals:tt)* ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ $($rest_work)* ]
+            vals: [ [ $($ticks)* ] $($rest_vals)* ]
+            nodes: [
+                $($nodes,)*
+                $crate::GateNode::Not(
+                    $crate::NodeIndex::new(0_u32 $( .saturating_add($child) )*)
+                ),
+            ]
+            ticks: [ $($ticks)* 1_u32 ]
+            cont: $cont
+        );
+    };
+
+    // --- Binary operators: and, or, xor, nand, nor, implies, xnor ---
+    (
+        @eval
+        work: [ [eval and ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: And
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval or ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: Or
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval xor ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: Xor
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval nand ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: Nand
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval nor ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: Nor
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval implies ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: Implies
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval xnor ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_first
+            variant: Xnor
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    (
+        @split_bin_first
+        variant: $variant:ident
+        args: [ true , $($rest:tt)+ ]
+        rest_work: $rest_work:tt
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_second
+            variant: $variant
+            first: [ true ]
+            second: [ $($rest)+ ]
+            rest_work: $rest_work
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @split_bin_first
+        variant: $variant:ident
+        args: [ false , $($rest:tt)+ ]
+        rest_work: $rest_work:tt
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_second
+            variant: $variant
+            first: [ false ]
+            second: [ $($rest)+ ]
+            rest_work: $rest_work
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @split_bin_first
+        variant: $variant:ident
+        args: [ $op:ident ( $($a:tt)* ) , $($rest:tt)+ ]
+        rest_work: $rest_work:tt
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_second
+            variant: $variant
+            first: [ $op ( $($a)* ) ]
+            second: [ $($rest)+ ]
+            rest_work: $rest_work
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @split_bin_first
+        variant: $variant:ident
+        args: [ ( $($grouped:tt)* ) , $($rest:tt)+ ]
+        rest_work: $rest_work:tt
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @split_bin_second
+            variant: $variant
+            first: [ ( $($grouped)* ) ]
+            second: [ $($rest)+ ]
+            rest_work: $rest_work
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    (
+        @split_bin_second
+        variant: $variant:ident
+        first: [ $($first:tt)+ ]
+        second: [ true $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $($first)+] [eval true] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @split_bin_second
+        variant: $variant:ident
+        first: [ $($first:tt)+ ]
+        second: [ false $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $($first)+] [eval false] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @split_bin_second
+        variant: $variant:ident
+        first: [ $($first:tt)+ ]
+        second: [ $op:ident ( $($a:tt)* ) $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $($first)+] [eval $op ( $($a)* )] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @split_bin_second
+        variant: $variant:ident
+        first: [ $($first:tt)+ ]
+        second: [ ( $($grouped:tt)* ) $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $($first)+] [eval ( $($grouped)* )] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    (
+        @eval
+        work: [ [emit_bin $variant:ident] $($rest_work:tt)* ]
+        vals: [ [ $($right:tt)* ] [ $($left:tt)* ] $($rest_vals:tt)* ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ $($rest_work)* ]
+            vals: [ [ $($ticks)* ] $($rest_vals)* ]
+            nodes: [
+                $($nodes,)*
+                $crate::GateNode::$variant(
+                    $crate::NodeIndex::new(0_u32 $( .saturating_add($left) )*),
+                    $crate::NodeIndex::new(0_u32 $( .saturating_add($right) )*),
+                ),
+            ]
+            ticks: [ $($ticks)* 1_u32 ]
+            cont: $cont
+        );
+    };
+
+    // --- N-ary operators: all(...), any(...) ---
+    (
+        @eval
+        work: [ [eval all ()] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval any ()] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval all ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @fold_start
+            variant: And
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [eval any ( $($args:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @fold_start
+            variant: Or
+            args: [ $($args)+ ]
+            rest_work: [ $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    // Multi-item @fold_start (must precede single-item arms)
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ true , $($more:tt)+ ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ false , $($more:tt)+ ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ $op:ident ( $($a:tt)* ) , $($more:tt)+ ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($a)* )] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ ( $($grouped:tt)* ) , $($more:tt)+ ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($grouped)* )] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    // Single-item @fold_start
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ true $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ false $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ $op:ident ( $($a:tt)* ) $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($a)* )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @fold_start
+        variant: $variant:ident
+        args: [ ( $($grouped:tt)* ) $(,)? ]
+        rest_work: [ $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($grouped)* )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    // Multi-item [fold ...] (must precede single-item arms)
+    (
+        @eval
+        work: [ [fold $variant:ident ( true , $($more:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] [emit_bin $variant] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [fold $variant:ident ( false , $($more:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] [emit_bin $variant] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [fold $variant:ident ( $op:ident ( $($a:tt)* ) , $($more:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($a)* )] [emit_bin $variant] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [fold $variant:ident ( ( $($grouped:tt)* ) , $($more:tt)+ )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($grouped)* )] [emit_bin $variant] [fold $variant ( $($more)+ )] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+
+    // Single-item [fold ...]
+    (
+        @eval
+        work: [ [fold $variant:ident ( true $(,)? )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [fold $variant:ident ( false $(,)? )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [fold $variant:ident ( $op:ident ( $($a:tt)* ) $(,)? )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($a)* )] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+    (
+        @eval
+        work: [ [fold $variant:ident ( ( $($grouped:tt)* ) $(,)? )] $($rest_work:tt)* ]
+        vals: $vals:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        cont: $cont:tt
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($grouped)* )] [emit_bin $variant] $($rest_work)* ]
+            vals: $vals
+            nodes: $nodes
+            ticks: $ticks
+            cont: $cont
+        );
+    };
+}
+
+/// Declares a compile-time validated `const` [`PolicyRef<'static, P, O>`](crate::PolicyRef) without manual node indexing.
+///
+/// Each rule pairs a declarative boolean gate expression (supporting all 11 operators plus
+/// `all(...)` and `any(...)`) with a typed outcome `O`, ending with a mandatory explicit
+/// `fallback: expr` (or `fallback => expr`) clause.
+///
+/// The macro computes flat topological indices across the shared node arena automatically and
+/// validates the policy at compile time via [`crate::PolicyRef::from_slices_const_checked`].
+///
+/// # Example
+///
+/// ```
+/// use gate_policy::{const_policy, GateError, SelectionSource};
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// enum Feature {
+///     SignedIn,
+///     Suspended,
+///     Admin,
+/// }
+///
+/// #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// enum Access {
+///     Allow,
+///     Deny,
+/// }
+///
+/// const_policy! {
+///     /// Ordered access policy with mandatory fallback.
+///     pub const ACCESS_POLICY: Feature => Access {
+///         leaf(Feature::Admin) => Access::Allow,
+///         all(leaf(Feature::SignedIn), not(leaf(Feature::Suspended))) => Access::Allow,
+///         fallback: Access::Deny,
+///     }
+/// }
+///
+/// # fn main() -> Result<(), GateError> {
+/// let decision: (&Access, SelectionSource) =
+///     ACCESS_POLICY.select_first_with_source(|feature: &Feature| {
+///         matches!(feature, Feature::SignedIn)
+///     })?;
+/// assert_eq!(decision, (&Access::Allow, SelectionSource::Rule(1)));
+/// # Ok(())
+/// # }
+/// ```
+#[macro_export]
+macro_rules! const_policy {
+    (
+        $(#[$meta:meta])*
+        $vis:vis const $name:ident : $leaf_ty:ty => $outcome_ty:ty {
+            fallback : $fallback:expr $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis const $name: $crate::PolicyRef<'static, $leaf_ty, $outcome_ty> = {
+            const NODES: &[$crate::GateNode<$leaf_ty>] = &[];
+            const RULES: &[$crate::PolicyRule<$outcome_ty>] = &[];
+            $crate::PolicyRef::from_slices_const_checked(
+                NODES,
+                RULES,
+                $fallback,
+            )
+        };
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const $name:ident : $leaf_ty:ty => $outcome_ty:ty {
+            fallback => $fallback:expr $(,)?
+        }
+    ) => {
+        $(#[$meta])*
+        $vis const $name: $crate::PolicyRef<'static, $leaf_ty, $outcome_ty> = {
+            const NODES: &[$crate::GateNode<$leaf_ty>] = &[];
+            const RULES: &[$crate::PolicyRule<$outcome_ty>] = &[];
+            $crate::PolicyRef::from_slices_const_checked(
+                NODES,
+                RULES,
+                $fallback,
+            )
+        };
+    };
+    (
+        $(#[$meta:meta])*
+        $vis:vis const $name:ident : $leaf_ty:ty => $outcome_ty:ty {
+            $($body:tt)+
+        }
+    ) => {
+        $crate::const_policy!(
+            @parse
+            header: [ [ $(#[$meta])* ] [ $vis ] $name [ $leaf_ty ] [ $outcome_ty ] ]
+            nodes: []
+            ticks: []
+            rules: []
+            body: [ $($body)+ ]
+        );
+    };
+
+    // --- Finalize on `fallback: expr` or `fallback => expr` ---
+    (
+        @parse
+        header: [ [ $(#[$meta:meta])* ] [ $vis:vis ] $name:ident [ $leaf_ty:ty ] [ $outcome_ty:ty ] ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        rules: [ $( ( [ $($rule_root:tt)* ] , $rule_outcome:expr ) )+ ]
+        body: [ fallback : $fallback:expr $(,)? ]
+    ) => {
+        $(#[$meta])*
+        $vis const $name: $crate::PolicyRef<'static, $leaf_ty, $outcome_ty> = {
+            const NODES: &[$crate::GateNode<$leaf_ty>] = &[
+                $( $nodes, )*
+            ];
+            const RULES: &[$crate::PolicyRule<$outcome_ty>] = &[
+                $(
+                    $crate::PolicyRule::new(
+                        $crate::NodeIndex::new(0_u32 $( .saturating_add($rule_root) )*),
+                        $rule_outcome,
+                    ),
+                )+
+            ];
+            $crate::PolicyRef::from_slices_const_checked(
+                NODES,
+                RULES,
+                $fallback,
+            )
+        };
+    };
+    (
+        @parse
+        header: [ [ $(#[$meta:meta])* ] [ $vis:vis ] $name:ident [ $leaf_ty:ty ] [ $outcome_ty:ty ] ]
+        nodes: [ $($nodes:expr,)* ]
+        ticks: [ $($ticks:tt)* ]
+        rules: [ $( ( [ $($rule_root:tt)* ] , $rule_outcome:expr ) )+ ]
+        body: [ fallback => $fallback:expr $(,)? ]
+    ) => {
+        $(#[$meta])*
+        $vis const $name: $crate::PolicyRef<'static, $leaf_ty, $outcome_ty> = {
+            const NODES: &[$crate::GateNode<$leaf_ty>] = &[
+                $( $nodes, )*
+            ];
+            const RULES: &[$crate::PolicyRule<$outcome_ty>] = &[
+                $(
+                    $crate::PolicyRule::new(
+                        $crate::NodeIndex::new(0_u32 $( .saturating_add($rule_root) )*),
+                        $rule_outcome,
+                    ),
+                )+
+            ];
+            $crate::PolicyRef::from_slices_const_checked(
+                NODES,
+                RULES,
+                $fallback,
+            )
+        };
+    };
+
+    // --- Parse one rule: `gate_expr => outcome_expr, rest...` ---
+    (
+        @parse
+        header: $header:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        rules: $rules:tt
+        body: [ true => $outcome:expr , $($rest_body:tt)+ ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval true] ]
+            vals: []
+            nodes: $nodes
+            ticks: $ticks
+            cont: [ @finish_policy_rule $header [ $outcome ] $rules [ $($rest_body)+ ] ]
+        );
+    };
+    (
+        @parse
+        header: $header:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        rules: $rules:tt
+        body: [ false => $outcome:expr , $($rest_body:tt)+ ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval false] ]
+            vals: []
+            nodes: $nodes
+            ticks: $ticks
+            cont: [ @finish_policy_rule $header [ $outcome ] $rules [ $($rest_body)+ ] ]
+        );
+    };
+    (
+        @parse
+        header: $header:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        rules: $rules:tt
+        body: [ $op:ident ( $($args:tt)* ) => $outcome:expr , $($rest_body:tt)+ ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval $op ( $($args)* )] ]
+            vals: []
+            nodes: $nodes
+            ticks: $ticks
+            cont: [ @finish_policy_rule $header [ $outcome ] $rules [ $($rest_body)+ ] ]
+        );
+    };
+    (
+        @parse
+        header: $header:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        rules: $rules:tt
+        body: [ ( $($grouped:tt)* ) => $outcome:expr , $($rest_body:tt)+ ]
+    ) => {
+        $crate::const_gate!(
+            @eval
+            work: [ [eval ( $($grouped)* )] ]
+            vals: []
+            nodes: $nodes
+            ticks: $ticks
+            cont: [ @finish_policy_rule $header [ $outcome ] $rules [ $($rest_body)+ ] ]
+        );
+    };
+
+    // --- Callback from `const_gate!(@eval ...)` after lowering one rule ---
+    (
+        @after_rule
+        header: $header:tt
+        nodes: $nodes:tt
+        ticks: $ticks:tt
+        rules: $rules:tt
+        body: $body:tt
+    ) => {
+        $crate::const_policy!(
+            @parse
+            header: $header
+            nodes: $nodes
+            ticks: $ticks
+            rules: $rules
+            body: $body
+        );
     };
 }

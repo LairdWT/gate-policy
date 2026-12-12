@@ -2,7 +2,7 @@
 
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
-#[cfg(feature = "alloc")]
+use core::error::Error;
 use core::fmt;
 #[cfg(feature = "alloc")]
 use core::marker::PhantomData;
@@ -18,15 +18,68 @@ use crate::arena::Gate;
 #[cfg(feature = "alloc")]
 use crate::arena::OwnedGate;
 #[cfg(feature = "alloc")]
-use crate::models::{GateError, ValidationLimits};
-use crate::models::{GateNode, NodeIndex};
+use crate::models::ValidationLimits;
+use crate::models::{GateError, GateNode, NodeIndex};
 #[cfg(feature = "alloc")]
 use crate::policy::OwnedPolicy;
 use crate::policy::{Policy, PolicyRule};
 
+/// Typed error returned by two-phase compact deserialization and structural validation.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CompactDecodeError<E> {
+    /// Wire deserialization failed before or during payload decoding.
+    Deserialize(E),
+    /// Structural gate or policy validation failed after decoding wire parts.
+    Validation(GateError),
+}
+
+impl<E> fmt::Display for CompactDecodeError<E>
+where
+    E: fmt::Display,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Deserialize(error) => fmt::Display::fmt(error, formatter),
+            Self::Validation(error) => fmt::Display::fmt(error, formatter),
+        }
+    }
+}
+
+impl<E> Error for CompactDecodeError<E>
+where
+    E: Error + 'static,
+{
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Deserialize(error) => Some(error),
+            Self::Validation(error) => Some(error),
+        }
+    }
+}
+
 /// Serializes or deserializes a [`Gate`] directly as a flat topological node array plus root index.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CompactGate<P, Storage>(pub Gate<P, Storage>);
+
+impl<P, Storage> Clone for CompactGate<P, Storage>
+where
+    Gate<P, Storage>: Clone,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<P, Storage> Copy for CompactGate<P, Storage> where Gate<P, Storage>: Copy {}
+
+impl<P, Storage> From<Gate<P, Storage>> for CompactGate<P, Storage> {
+    #[inline]
+    fn from(gate: Gate<P, Storage>) -> Self {
+        Self(gate)
+    }
+}
 
 impl<P, Storage> CompactGate<P, Storage> {
     /// Unwraps the inner validated [`Gate`].
@@ -41,6 +94,36 @@ impl<P, Storage> CompactGate<P, Storage> {
     }
 }
 
+/// Serializes a [`Gate`] directly in the compact flat-arena wire format.
+///
+/// # Parameters
+///
+/// - `gate`: validated gate arena to serialize.
+/// - `serializer`: target `serde` [`Serializer`].
+///
+/// # Returns
+///
+/// The serializer's success value `S::Ok`.
+///
+/// # Errors
+///
+/// Returns `S::Error` if `serializer` fails to emit the compact gate structure.
+pub fn serialize_compact_gate<P, Storage, S>(
+    gate: &Gate<P, Storage>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    P: Serialize,
+    Storage: AsRef<[GateNode<P>]>,
+    S: Serializer,
+{
+    let mut state: S::SerializeStruct = serializer.serialize_struct("CompactGate", 2)?;
+    let nodes_slice: CompactNodesSlice<'_, P> = CompactNodesSlice(gate.nodes());
+    state.serialize_field("nodes", &nodes_slice)?;
+    state.serialize_field("root", &gate.root().get())?;
+    state.end()
+}
+
 impl<P, Storage> Serialize for CompactGate<P, Storage>
 where
     P: Serialize,
@@ -50,11 +133,7 @@ where
     where
         S: Serializer,
     {
-        let mut state: S::SerializeStruct = serializer.serialize_struct("CompactGate", 2)?;
-        let nodes_slice: CompactNodesSlice<'_, P> = CompactNodesSlice(self.0.nodes());
-        state.serialize_field("nodes", &nodes_slice)?;
-        state.serialize_field("root", &self.0.root().get())?;
-        state.end()
+        serialize_compact_gate(&self.0, serializer)
     }
 }
 
@@ -74,10 +153,34 @@ where
 }
 
 /// Serializes or deserializes a [`Policy`] directly as a flat node array, rule table, and fallback.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq, Hash)]
 pub struct CompactPolicy<P, O, NodeStorage, RuleStorage>(
     pub Policy<P, O, NodeStorage, RuleStorage>,
 );
+
+impl<P, O, NodeStorage, RuleStorage> Clone for CompactPolicy<P, O, NodeStorage, RuleStorage>
+where
+    Policy<P, O, NodeStorage, RuleStorage>: Clone,
+{
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<P, O, NodeStorage, RuleStorage> Copy for CompactPolicy<P, O, NodeStorage, RuleStorage> where
+    Policy<P, O, NodeStorage, RuleStorage>: Copy
+{
+}
+
+impl<P, O, NodeStorage, RuleStorage> From<Policy<P, O, NodeStorage, RuleStorage>>
+    for CompactPolicy<P, O, NodeStorage, RuleStorage>
+{
+    #[inline]
+    fn from(policy: Policy<P, O, NodeStorage, RuleStorage>) -> Self {
+        Self(policy)
+    }
+}
 
 impl<P, O, NodeStorage, RuleStorage> CompactPolicy<P, O, NodeStorage, RuleStorage> {
     /// Unwraps the inner validated [`Policy`].
@@ -92,6 +195,40 @@ impl<P, O, NodeStorage, RuleStorage> CompactPolicy<P, O, NodeStorage, RuleStorag
     }
 }
 
+/// Serializes a [`Policy`] directly in the compact flat-arena wire format.
+///
+/// # Parameters
+///
+/// - `policy`: validated policy to serialize.
+/// - `serializer`: target `serde` [`Serializer`].
+///
+/// # Returns
+///
+/// The serializer's success value `S::Ok`.
+///
+/// # Errors
+///
+/// Returns `S::Error` if `serializer` fails to emit the compact policy structure.
+pub fn serialize_compact_policy<P, O, NodeStorage, RuleStorage, S>(
+    policy: &Policy<P, O, NodeStorage, RuleStorage>,
+    serializer: S,
+) -> Result<S::Ok, S::Error>
+where
+    P: Serialize,
+    O: Serialize,
+    NodeStorage: AsRef<[GateNode<P>]>,
+    RuleStorage: AsRef<[PolicyRule<O>]>,
+    S: Serializer,
+{
+    let mut state: S::SerializeStruct = serializer.serialize_struct("CompactPolicy", 3)?;
+    let nodes_slice: CompactNodesSlice<'_, P> = CompactNodesSlice(policy.nodes());
+    let rules_slice: CompactRulesSlice<'_, O> = CompactRulesSlice(policy.rules());
+    state.serialize_field("nodes", &nodes_slice)?;
+    state.serialize_field("rules", &rules_slice)?;
+    state.serialize_field("fallback", policy.fallback())?;
+    state.end()
+}
+
 impl<P, O, NodeStorage, RuleStorage> Serialize for CompactPolicy<P, O, NodeStorage, RuleStorage>
 where
     P: Serialize,
@@ -103,13 +240,7 @@ where
     where
         S: Serializer,
     {
-        let mut state: S::SerializeStruct = serializer.serialize_struct("CompactPolicy", 3)?;
-        let nodes_slice: CompactNodesSlice<'_, P> = CompactNodesSlice(self.0.nodes());
-        let rules_slice: CompactRulesSlice<'_, O> = CompactRulesSlice(self.0.rules());
-        state.serialize_field("nodes", &nodes_slice)?;
-        state.serialize_field("rules", &rules_slice)?;
-        state.serialize_field("fallback", self.0.fallback())?;
-        state.end()
+        serialize_compact_policy(&self.0, serializer)
     }
 }
 
@@ -420,13 +551,20 @@ fn build_binary_node<P>(
 }
 
 #[cfg(feature = "alloc")]
-struct CompactNodesSeed<P> {
+const COMPACT_GATE_EXPECTED: &str = "compact gate struct with `nodes` and `root`";
+
+#[cfg(feature = "alloc")]
+const COMPACT_POLICY_EXPECTED: &str = "compact policy struct with `nodes`, `rules`, and `fallback`";
+
+#[cfg(feature = "alloc")]
+struct CompactNodesSeed<'err, P> {
     limits: ValidationLimits,
+    limit_error: &'err mut Option<GateError>,
     _marker: PhantomData<fn() -> P>,
 }
 
 #[cfg(feature = "alloc")]
-impl<'de, P> DeserializeSeed<'de> for CompactNodesSeed<P>
+impl<'de, P> DeserializeSeed<'de> for CompactNodesSeed<'_, P>
 where
     P: Deserialize<'de>,
 {
@@ -436,19 +574,23 @@ where
     where
         D: Deserializer<'de>,
     {
-        deserializer
-            .deserialize_seq(CompactNodesVisitor::<P> { limits: self.limits, _marker: PhantomData })
+        deserializer.deserialize_seq(CompactNodesVisitor::<P> {
+            limits: self.limits,
+            limit_error: self.limit_error,
+            _marker: PhantomData,
+        })
     }
 }
 
 #[cfg(feature = "alloc")]
-struct CompactNodesVisitor<P> {
+struct CompactNodesVisitor<'err, P> {
     limits: ValidationLimits,
+    limit_error: &'err mut Option<GateError>,
     _marker: PhantomData<fn() -> P>,
 }
 
 #[cfg(feature = "alloc")]
-impl<'de, P> Visitor<'de> for CompactNodesVisitor<P>
+impl<'de, P> Visitor<'de> for CompactNodesVisitor<'_, P>
 where
     P: Deserialize<'de>,
 {
@@ -465,17 +607,24 @@ where
         let max_nodes_usize: usize = usize::try_from(self.limits.max_nodes).unwrap_or(usize::MAX);
         let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_nodes_usize);
         let mut nodes: Vec<GateNode<P>> = Vec::with_capacity(initial_cap);
-        while let Some(owned) = seq.next_element::<CompactNodeOwned<P>>()? {
+        loop {
             if nodes.len() >= max_nodes_usize {
-                let count: u32 = u32::try_from(nodes.len())
-                    .ok()
-                    .and_then(|len_u32: u32| len_u32.checked_add(1))
-                    .unwrap_or(u32::MAX);
-                return Err(DeError::custom(GateError::NodeLimitExceeded {
-                    count,
-                    max_nodes: self.limits.max_nodes,
-                }));
+                let extra: Option<IgnoredAny> = seq.next_element()?;
+                if extra.is_some() {
+                    let count: u32 = u32::try_from(nodes.len())
+                        .ok()
+                        .and_then(|len_u32: u32| len_u32.checked_add(1))
+                        .unwrap_or(u32::MAX);
+                    let gate_error: GateError =
+                        GateError::NodeLimitExceeded { count, max_nodes: self.limits.max_nodes };
+                    *self.limit_error = Some(gate_error);
+                    return Err(DeError::custom(gate_error));
+                }
+                break;
             }
+            let Some(owned): Option<CompactNodeOwned<P>> = seq.next_element()? else {
+                break;
+            };
             nodes.push(owned.0);
         }
         Ok(nodes)
@@ -522,20 +671,27 @@ impl Visitor<'_> for CompactGateFieldVisitor {
 }
 
 #[cfg(feature = "alloc")]
-struct CompactGateVisitor<P> {
+struct RawCompactGate<P> {
+    nodes: Vec<GateNode<P>>,
+    root: u32,
+}
+
+#[cfg(feature = "alloc")]
+struct RawCompactGateVisitor<'err, P> {
     limits: ValidationLimits,
+    limit_error: &'err mut Option<GateError>,
     _marker: PhantomData<fn() -> P>,
 }
 
 #[cfg(feature = "alloc")]
-impl<'de, P> Visitor<'de> for CompactGateVisitor<P>
+impl<'de, P> Visitor<'de> for RawCompactGateVisitor<'_, P>
 where
     P: Deserialize<'de>,
 {
-    type Value = CompactGate<P, Vec<GateNode<P>>>;
+    type Value = RawCompactGate<P>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("compact gate struct with `nodes` and `root`")
+        formatter.write_str(COMPACT_GATE_EXPECTED)
     }
 
     fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
@@ -543,17 +699,21 @@ where
         Seq: SeqAccess<'de>,
     {
         let limits: ValidationLimits = self.limits;
-        let Some(nodes): Option<Vec<GateNode<P>>> =
-            seq.next_element_seed(CompactNodesSeed { limits, _marker: PhantomData })?
+        let Some(nodes): Option<Vec<GateNode<P>>> = seq.next_element_seed(CompactNodesSeed {
+            limits,
+            limit_error: self.limit_error,
+            _marker: PhantomData,
+        })?
         else {
-            return Err(DeError::invalid_length(0, &self));
+            return Err(DeError::invalid_length(0, &COMPACT_GATE_EXPECTED));
         };
         let Some(root): Option<u32> = seq.next_element()? else {
-            return Err(DeError::invalid_length(1, &self));
+            return Err(DeError::invalid_length(1, &COMPACT_GATE_EXPECTED));
         };
-        let gate: OwnedGate<P> =
-            OwnedGate::from_parts(nodes, NodeIndex::new(root), limits).map_err(DeError::custom)?;
-        Ok(CompactGate(gate))
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(DeError::invalid_length(3, &COMPACT_GATE_EXPECTED));
+        }
+        Ok(RawCompactGate { nodes, root })
     }
 
     fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
@@ -569,8 +729,11 @@ where
                     if nodes.is_some() {
                         return Err(DeError::duplicate_field("nodes"));
                     }
-                    let parsed: Vec<GateNode<P>> =
-                        map.next_value_seed(CompactNodesSeed { limits, _marker: PhantomData })?;
+                    let parsed: Vec<GateNode<P>> = map.next_value_seed(CompactNodesSeed {
+                        limits,
+                        limit_error: self.limit_error,
+                        _marker: PhantomData,
+                    })?;
                     nodes = Some(parsed);
                 }
                 CompactGateField::Root => {
@@ -587,10 +750,7 @@ where
         let Some(final_root): Option<u32> = root else {
             return Err(DeError::missing_field("root"));
         };
-        let gate: OwnedGate<P> =
-            OwnedGate::from_parts(final_nodes, NodeIndex::new(final_root), limits)
-                .map_err(DeError::custom)?;
-        Ok(CompactGate(gate))
+        Ok(RawCompactGate { nodes: final_nodes, root: final_root })
     }
 }
 
@@ -677,6 +837,9 @@ where
         let Some(outcome): Option<O> = seq.next_element()? else {
             return Err(DeError::invalid_length(1, &self));
         };
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(DeError::invalid_length(3, &self));
+        }
         Ok(CompactRuleOwned(PolicyRule::new(
             NodeIndex::new(gate_root),
             outcome,
@@ -719,13 +882,14 @@ where
 }
 
 #[cfg(feature = "alloc")]
-struct CompactRulesSeed<O> {
+struct CompactRulesSeed<'err, O> {
     limits: ValidationLimits,
+    limit_error: &'err mut Option<GateError>,
     _marker: PhantomData<fn() -> O>,
 }
 
 #[cfg(feature = "alloc")]
-impl<'de, O> DeserializeSeed<'de> for CompactRulesSeed<O>
+impl<'de, O> DeserializeSeed<'de> for CompactRulesSeed<'_, O>
 where
     O: Deserialize<'de>,
 {
@@ -735,19 +899,23 @@ where
     where
         D: Deserializer<'de>,
     {
-        deserializer
-            .deserialize_seq(CompactRulesVisitor::<O> { limits: self.limits, _marker: PhantomData })
+        deserializer.deserialize_seq(CompactRulesVisitor::<O> {
+            limits: self.limits,
+            limit_error: self.limit_error,
+            _marker: PhantomData,
+        })
     }
 }
 
 #[cfg(feature = "alloc")]
-struct CompactRulesVisitor<O> {
+struct CompactRulesVisitor<'err, O> {
     limits: ValidationLimits,
+    limit_error: &'err mut Option<GateError>,
     _marker: PhantomData<fn() -> O>,
 }
 
 #[cfg(feature = "alloc")]
-impl<'de, O> Visitor<'de> for CompactRulesVisitor<O>
+impl<'de, O> Visitor<'de> for CompactRulesVisitor<'_, O>
 where
     O: Deserialize<'de>,
 {
@@ -761,20 +929,27 @@ where
     where
         Seq: SeqAccess<'de>,
     {
-        let max_rules_usize: usize = usize::try_from(self.limits.rule_limit).unwrap_or(usize::MAX);
+        let max_rules_usize: usize = usize::try_from(self.limits.max_rules).unwrap_or(usize::MAX);
         let initial_cap: usize = seq.size_hint().unwrap_or(0).min(max_rules_usize);
         let mut rules: Vec<PolicyRule<O>> = Vec::with_capacity(initial_cap);
-        while let Some(owned) = seq.next_element::<CompactRuleOwned<O>>()? {
+        loop {
             if rules.len() >= max_rules_usize {
-                let count: u32 = u32::try_from(rules.len())
-                    .ok()
-                    .and_then(|len_u32: u32| len_u32.checked_add(1))
-                    .unwrap_or(u32::MAX);
-                return Err(DeError::custom(GateError::RuleLimitExceeded {
-                    count,
-                    max_rules: self.limits.rule_limit,
-                }));
+                let extra: Option<IgnoredAny> = seq.next_element()?;
+                if extra.is_some() {
+                    let count: u32 = u32::try_from(rules.len())
+                        .ok()
+                        .and_then(|len_u32: u32| len_u32.checked_add(1))
+                        .unwrap_or(u32::MAX);
+                    let gate_error: GateError =
+                        GateError::RuleLimitExceeded { count, max_rules: self.limits.max_rules };
+                    *self.limit_error = Some(gate_error);
+                    return Err(DeError::custom(gate_error));
+                }
+                break;
             }
+            let Some(owned): Option<CompactRuleOwned<O>> = seq.next_element()? else {
+                break;
+            };
             rules.push(owned.0);
         }
         Ok(rules)
@@ -823,24 +998,29 @@ impl Visitor<'_> for CompactPolicyFieldVisitor {
 }
 
 #[cfg(feature = "alloc")]
-type OwnedCompactPolicy<P, O> = CompactPolicy<P, O, Vec<GateNode<P>>, Vec<PolicyRule<O>>>;
+struct RawCompactPolicy<P, O> {
+    nodes: Vec<GateNode<P>>,
+    rules: Vec<PolicyRule<O>>,
+    fallback: O,
+}
 
 #[cfg(feature = "alloc")]
-struct CompactPolicyVisitor<P, O> {
+struct RawCompactPolicyVisitor<'err, P, O> {
     limits: ValidationLimits,
+    limit_error: &'err mut Option<GateError>,
     _marker: PhantomData<fn() -> (P, O)>,
 }
 
 #[cfg(feature = "alloc")]
-impl<'de, P, O> Visitor<'de> for CompactPolicyVisitor<P, O>
+impl<'de, P, O> Visitor<'de> for RawCompactPolicyVisitor<'_, P, O>
 where
     P: Deserialize<'de>,
     O: Deserialize<'de>,
 {
-    type Value = OwnedCompactPolicy<P, O>;
+    type Value = RawCompactPolicy<P, O>;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("compact policy struct with `nodes`, `rules`, and `fallback`")
+        formatter.write_str(COMPACT_POLICY_EXPECTED)
     }
 
     fn visit_seq<Seq>(self, mut seq: Seq) -> Result<Self::Value, Seq::Error>
@@ -848,22 +1028,29 @@ where
         Seq: SeqAccess<'de>,
     {
         let limits: ValidationLimits = self.limits;
-        let Some(nodes): Option<Vec<GateNode<P>>> =
-            seq.next_element_seed(CompactNodesSeed { limits, _marker: PhantomData })?
+        let Some(nodes): Option<Vec<GateNode<P>>> = seq.next_element_seed(CompactNodesSeed {
+            limits,
+            limit_error: self.limit_error,
+            _marker: PhantomData,
+        })?
         else {
-            return Err(DeError::invalid_length(0, &self));
+            return Err(DeError::invalid_length(0, &COMPACT_POLICY_EXPECTED));
         };
-        let Some(rules): Option<Vec<PolicyRule<O>>> =
-            seq.next_element_seed(CompactRulesSeed { limits, _marker: PhantomData })?
+        let Some(rules): Option<Vec<PolicyRule<O>>> = seq.next_element_seed(CompactRulesSeed {
+            limits,
+            limit_error: self.limit_error,
+            _marker: PhantomData,
+        })?
         else {
-            return Err(DeError::invalid_length(1, &self));
+            return Err(DeError::invalid_length(1, &COMPACT_POLICY_EXPECTED));
         };
         let Some(fallback): Option<O> = seq.next_element()? else {
-            return Err(DeError::invalid_length(2, &self));
+            return Err(DeError::invalid_length(2, &COMPACT_POLICY_EXPECTED));
         };
-        let policy: OwnedPolicy<P, O> =
-            OwnedPolicy::from_parts(nodes, rules, fallback, limits).map_err(DeError::custom)?;
-        Ok(CompactPolicy(policy))
+        if seq.next_element::<IgnoredAny>()?.is_some() {
+            return Err(DeError::invalid_length(4, &COMPACT_POLICY_EXPECTED));
+        }
+        Ok(RawCompactPolicy { nodes, rules, fallback })
     }
 
     fn visit_map<Map>(self, mut map: Map) -> Result<Self::Value, Map::Error>
@@ -880,16 +1067,22 @@ where
                     if nodes.is_some() {
                         return Err(DeError::duplicate_field("nodes"));
                     }
-                    let parsed: Vec<GateNode<P>> =
-                        map.next_value_seed(CompactNodesSeed { limits, _marker: PhantomData })?;
+                    let parsed: Vec<GateNode<P>> = map.next_value_seed(CompactNodesSeed {
+                        limits,
+                        limit_error: self.limit_error,
+                        _marker: PhantomData,
+                    })?;
                     nodes = Some(parsed);
                 }
                 CompactPolicyField::Rules => {
                     if rules.is_some() {
                         return Err(DeError::duplicate_field("rules"));
                     }
-                    let parsed: Vec<PolicyRule<O>> =
-                        map.next_value_seed(CompactRulesSeed { limits, _marker: PhantomData })?;
+                    let parsed: Vec<PolicyRule<O>> = map.next_value_seed(CompactRulesSeed {
+                        limits,
+                        limit_error: self.limit_error,
+                        _marker: PhantomData,
+                    })?;
                     rules = Some(parsed);
                 }
                 CompactPolicyField::Fallback => {
@@ -900,17 +1093,16 @@ where
                 }
             }
         }
-        finalize_compact_policy(nodes, rules, fallback, limits)
+        extract_raw_compact_policy(nodes, rules, fallback)
     }
 }
 
 #[cfg(feature = "alloc")]
-fn finalize_compact_policy<P, O, ErrType>(
+fn extract_raw_compact_policy<P, O, ErrType>(
     nodes: Option<Vec<GateNode<P>>>,
     rules: Option<Vec<PolicyRule<O>>>,
     fallback: Option<O>,
-    limits: ValidationLimits,
-) -> Result<OwnedCompactPolicy<P, O>, ErrType>
+) -> Result<RawCompactPolicy<P, O>, ErrType>
 where
     ErrType: DeError,
 {
@@ -923,10 +1115,98 @@ where
     let Some(final_fallback): Option<O> = fallback else {
         return Err(DeError::missing_field("fallback"));
     };
-    let policy: OwnedPolicy<P, O> =
-        OwnedPolicy::from_parts(final_nodes, final_rules, final_fallback, limits)
-            .map_err(DeError::custom)?;
-    Ok(CompactPolicy(policy))
+    Ok(RawCompactPolicy { nodes: final_nodes, rules: final_rules, fallback: final_fallback })
+}
+
+/// Decodes and validates a compact [`OwnedGate`] from `deserializer`, preserving typed validation errors.
+///
+/// # Parameters
+///
+/// - `deserializer`: any `serde` [`Deserializer`] producing the compact gate wire format.
+/// - `limits`: structural depth and node-count bounds enforced during deserialization and validation.
+///
+/// # Returns
+///
+/// A validated [`OwnedGate`] decoded under `limits`.
+///
+/// # Errors
+///
+/// Returns [`CompactDecodeError::Deserialize`] on wire syntax errors, or
+/// [`CompactDecodeError::Validation`] on structural or limit violations.
+#[cfg(feature = "alloc")]
+pub fn decode_compact_gate_with_limits<'de, D, P>(
+    deserializer: D,
+    limits: ValidationLimits,
+) -> Result<OwnedGate<P>, CompactDecodeError<D::Error>>
+where
+    D: Deserializer<'de>,
+    P: Deserialize<'de>,
+{
+    let mut limit_error: Option<GateError> = None;
+    let raw_result: Result<RawCompactGate<P>, D::Error> = deserializer.deserialize_struct(
+        "CompactGate",
+        COMPACT_GATE_FIELDS,
+        RawCompactGateVisitor::<P> { limits, limit_error: &mut limit_error, _marker: PhantomData },
+    );
+    let raw: RawCompactGate<P> = match raw_result {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            if let Some(gate_error) = limit_error {
+                return Err(CompactDecodeError::Validation(gate_error));
+            }
+            return Err(CompactDecodeError::Deserialize(error));
+        }
+    };
+    OwnedGate::from_parts(raw.nodes, NodeIndex::new(raw.root), limits)
+        .map_err(CompactDecodeError::Validation)
+}
+
+/// Decodes and validates a compact [`OwnedPolicy`] from `deserializer`, preserving typed validation errors.
+///
+/// # Parameters
+///
+/// - `deserializer`: any `serde` [`Deserializer`] producing the compact policy wire format.
+/// - `limits`: structural depth, node-count, and rule-count bounds enforced during deserialization and validation.
+///
+/// # Returns
+///
+/// A validated [`OwnedPolicy`] decoded under `limits`.
+///
+/// # Errors
+///
+/// Returns [`CompactDecodeError::Deserialize`] on wire syntax errors, or
+/// [`CompactDecodeError::Validation`] on structural or limit violations.
+#[cfg(feature = "alloc")]
+pub fn decode_compact_policy_with_limits<'de, D, P, O>(
+    deserializer: D,
+    limits: ValidationLimits,
+) -> Result<OwnedPolicy<P, O>, CompactDecodeError<D::Error>>
+where
+    D: Deserializer<'de>,
+    P: Deserialize<'de>,
+    O: Deserialize<'de>,
+{
+    let mut limit_error: Option<GateError> = None;
+    let raw_result: Result<RawCompactPolicy<P, O>, D::Error> = deserializer.deserialize_struct(
+        "CompactPolicy",
+        COMPACT_POLICY_FIELDS,
+        RawCompactPolicyVisitor::<P, O> {
+            limits,
+            limit_error: &mut limit_error,
+            _marker: PhantomData,
+        },
+    );
+    let raw: RawCompactPolicy<P, O> = match raw_result {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            if let Some(gate_error) = limit_error {
+                return Err(CompactDecodeError::Validation(gate_error));
+            }
+            return Err(CompactDecodeError::Deserialize(error));
+        }
+    };
+    OwnedPolicy::from_parts(raw.nodes, raw.rules, raw.fallback, limits)
+        .map_err(CompactDecodeError::Validation)
 }
 
 /// Deserializes a compact [`OwnedGate`] from `deserializer` while enforcing explicit `limits`.
@@ -952,12 +1232,11 @@ where
     P: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    let compact: CompactGate<P, Vec<GateNode<P>>> = deserializer.deserialize_struct(
-        "CompactGate",
-        COMPACT_GATE_FIELDS,
-        CompactGateVisitor::<P> { limits, _marker: PhantomData },
-    )?;
-    Ok(compact.into_inner())
+    match decode_compact_gate_with_limits(deserializer, limits) {
+        Ok(gate) => Ok(gate),
+        Err(CompactDecodeError::Deserialize(error)) => Err(error),
+        Err(CompactDecodeError::Validation(gate_error)) => Err(DeError::custom(gate_error)),
+    }
 }
 
 /// Deserializes a compact [`OwnedPolicy`] from `deserializer` while enforcing explicit `limits`.
@@ -984,10 +1263,9 @@ where
     O: Deserialize<'de>,
     D: Deserializer<'de>,
 {
-    let compact: OwnedCompactPolicy<P, O> = deserializer.deserialize_struct(
-        "CompactPolicy",
-        COMPACT_POLICY_FIELDS,
-        CompactPolicyVisitor::<P, O> { limits, _marker: PhantomData },
-    )?;
-    Ok(compact.into_inner())
+    match decode_compact_policy_with_limits(deserializer, limits) {
+        Ok(policy) => Ok(policy),
+        Err(CompactDecodeError::Deserialize(error)) => Err(error),
+        Err(CompactDecodeError::Validation(gate_error)) => Err(DeError::custom(gate_error)),
+    }
 }
