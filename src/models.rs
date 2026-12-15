@@ -22,6 +22,14 @@ pub const DEFAULT_MAX_CODEGEN_BYTES: usize = 262_144;
 /// Fixed call-stack frame capacity used by the zero-allocation fast evaluator.
 pub const HARD_STACK_CAP: usize = 64;
 
+/// Zero-extend the validated depth for array lengths on every Rust pointer width.
+pub(crate) const fn scratch_len(depth: u16) -> usize {
+    let mut bytes: [u8; size_of::<usize>()] = [0; size_of::<usize>()];
+    let [low, high, ..]: &mut [u8; size_of::<usize>()] = &mut bytes;
+    [*low, *high] = depth.to_le_bytes();
+    usize::from_le_bytes(bytes)
+}
+
 /// Fixed bottom-up depth-table capacity used by runtime `#![no_std]` (no-`alloc`) validation.
 pub const NO_ALLOC_VALIDATION_CAP: usize = 1024;
 
@@ -123,6 +131,53 @@ pub enum GateNode<P> {
     Implies(NodeIndex, NodeIndex),
     /// Logical biconditional (`left == right`); evaluates both operands.
     Xnor(NodeIndex, NodeIndex),
+}
+
+impl<P> GateNode<P> {
+    /// Returns the inner leaf predicate reference when this node is [`GateNode::Leaf`].
+    ///
+    /// # Returns
+    ///
+    /// `Some(&P)` for [`GateNode::Leaf`], or `None` for constants and operator nodes.
+    #[inline]
+    #[must_use]
+    pub const fn as_leaf(&self) -> Option<&P> {
+        match self {
+            Self::Leaf(predicate) => Some(predicate),
+            Self::True
+            | Self::False
+            | Self::Not(_)
+            | Self::And(_, _)
+            | Self::Or(_, _)
+            | Self::Xor(_, _)
+            | Self::Nand(_, _)
+            | Self::Nor(_, _)
+            | Self::Implies(_, _)
+            | Self::Xnor(_, _) => None,
+        }
+    }
+
+    /// Returns the child [`NodeIndex`] operands of this node, if any.
+    ///
+    /// # Returns
+    ///
+    /// `(None, None)` for constants and leaves, `(Some(child), None)` for [`GateNode::Not`],
+    /// and `(Some(left), Some(right))` for binary operators.
+    #[inline]
+    #[must_use]
+    pub const fn children(&self) -> (Option<NodeIndex>, Option<NodeIndex>) {
+        match self {
+            Self::True | Self::False | Self::Leaf(_) => (None, None),
+            Self::Not(child) => (Some(*child), None),
+            Self::And(left, right)
+            | Self::Or(left, right)
+            | Self::Xor(left, right)
+            | Self::Nand(left, right)
+            | Self::Nor(left, right)
+            | Self::Implies(left, right)
+            | Self::Xnor(left, right) => (Some(*left), Some(*right)),
+        }
+    }
 }
 
 /// Structural safety bounds checked once during arena construction or deserialization.
@@ -269,6 +324,13 @@ pub enum GateError {
         /// Available stack frame capacity provided by the caller.
         capacity: u16,
     },
+    /// The caller supplied fewer memoization slots than arena nodes.
+    CacheCapacityExceeded {
+        /// One slot is required per arena node.
+        required_nodes: usize,
+        /// Number of slots supplied by the caller.
+        capacity: usize,
+    },
     /// Fixed bottom-up DP validation table was smaller than the arena prefix being validated.
     ValidationTableCapacityExceeded {
         /// Number of nodes required in the validation depth table.
@@ -329,6 +391,7 @@ impl GateError {
             Self::InvalidChildIndex { .. }
             | Self::InvalidRootIndex { .. }
             | Self::StackCapacityExceeded { .. }
+            | Self::CacheCapacityExceeded { .. }
             | Self::ValidationTableCapacityExceeded { .. }
             | Self::MissingLeafBit { .. } => None,
         }
@@ -352,6 +415,10 @@ impl fmt::Display for GateError {
             Self::StackCapacityExceeded { required_depth, capacity } => write!(
                 formatter,
                 "evaluation stack capacity {capacity} is smaller than required depth {required_depth}"
+            ),
+            Self::CacheCapacityExceeded { required_nodes, capacity } => write!(
+                formatter,
+                "evaluation cache capacity {capacity} is smaller than required nodes {required_nodes}"
             ),
             Self::ValidationTableCapacityExceeded { required_nodes, capacity } => write!(
                 formatter,

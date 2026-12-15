@@ -20,6 +20,17 @@
 //!   [`ValidationLimits::with_max_rules`]. Capture `#![no_std]` evaluation traces without
 //!   heap allocation via [`FixedTraceSink`] or [`SliceTraceSink`].
 //!
+//! ## Reusing evaluation storage
+//!
+//! Size the frame slice with [`Gate::required_scratch_len`] or [`Policy::required_scratch_len`].
+//! For shared subexpressions with stable inputs, supply one additional `Option<bool>`
+//! per arena node to [`Gate::evaluate_memoized_with_scratch`],
+//! [`Policy::select_first_memoized_with_source_scratch`] or
+//! [`Policy::select_all_memoized_with_scratch`]. The cache lasts for one call,
+//! including every rule visited in that call. Different nodes containing equal
+//! leaf values still invoke the predicate separately. Use the ordinary evaluator
+//! for callbacks that must observe every occurrence.
+//!
 //! ## Core `no_std` Example
 //!
 //! ```

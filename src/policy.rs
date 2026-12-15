@@ -209,6 +209,17 @@ where
         self.max_depth
     }
 
+    /// Size a caller-owned evaluation stack in a constant expression.
+    ///
+    /// # Returns
+    ///
+    /// The maximum [`crate::EvalFrame`] count across rules, or zero for fallback only.
+    #[inline]
+    #[must_use]
+    pub const fn required_scratch_len(&self) -> usize {
+        crate::models::scratch_len(self.max_depth)
+    }
+
     /// Returns a borrowed [`PolicyRef`] view over this policy's validated arena and rules.
     ///
     /// # Returns

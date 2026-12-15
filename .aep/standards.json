@@ -29,7 +29,7 @@
           "name": "pinned-cargo-format",
           "provides": ["format"],
           "program": { "toolchain": "cargo", "binary": "cargo" },
-          "args": ["fmt", "--all", "--", "--check", "--config-path", "<root>/rustfmt.toml"],
+          "args": ["fmt", "--all", "--", "--check"],
           "cwd": ".",
           "scope": "project",
           "timeoutSeconds": 600,
@@ -38,7 +38,7 @@
         }
       ]
     },
-    { "language": "toml", "paths": ["**/*.toml"], "native": [] },
+    { "language": "toml", "paths": ["**/*.toml", "**/Cargo.lock"], "native": [] },
     { "language": "json", "paths": ["**/*.json"], "native": [] },
     { "language": "markdown", "paths": ["**/*.md"], "native": [] }
   ],
@@ -48,7 +48,7 @@
       "paths": [".gitignore", "LICENSE-MIT", "LICENSE-APACHE"],
       "kind": "non-code",
       "reason": "Repository ignore patterns and license texts have no supported language grammar.",
-      "authority": "CODE.md"
+      "authority": "CODE.md#content-classifications"
     }
   ]
 }

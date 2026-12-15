@@ -20,6 +20,10 @@ Library: agent-enhanced-project
 - `std_instead_of_core`, `std_instead_of_alloc`, and `alloc_instead_of_core` are set to `deny` in `Cargo.toml` (stricter than the AEP `std` consumer baseline) to guarantee `#![no_std]` integrity across `--no-default-features`, `alloc`, `serde`, and `codegen`.
 - Toolchain pins stable 1.95.0 (edition 2024) so COSMOS, AEP, Singularity Engine, and Clan Battles can all consume the published crate.
 
+## Content classifications
+
+`.gitignore`, `LICENSE-MIT` and `LICENSE-APACHE` contain ignore patterns and license text. The non-code classification applies only to these three paths.
+
 ## Verification
 
 - `cargo fmt --all -- --check`

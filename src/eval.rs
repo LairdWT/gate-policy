@@ -1,4 +1,6 @@
-//! Iterative, zero-allocation short-circuit evaluators for validated [`Gate`] arenas.
+//! Iterative short-circuit evaluators for validated [`Gate`] arenas.
+
+mod memoized;
 
 use core::convert::Infallible;
 
@@ -381,6 +383,35 @@ impl<P, Storage> Gate<P, Storage>
 where
     Storage: AsRef<[GateNode<P>]>,
 {
+    /// Evaluates each reachable, non-skipped node at most once per call.
+    ///
+    /// Use a stable predicate for shared subexpressions. The cache keys are node
+    /// indices, so distinct leaves with equal payloads still run independently.
+    /// Left-to-right short-circuit order is preserved. Time and temporary heap
+    /// space are linear in the arena size, even for repeatedly shared branches.
+    ///
+    /// # Parameters
+    ///
+    /// - `evaluate_leaf`: returns the truth value of a visited predicate.
+    ///
+    /// # Returns
+    ///
+    /// The Boolean result at the gate root.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GateError`] if the stored root, depth or node references are invalid.
+    #[cfg(feature = "alloc")]
+    pub fn evaluate_memoized<Evaluator>(&self, evaluate_leaf: Evaluator) -> Result<bool, GateError>
+    where
+        Evaluator: FnMut(&P) -> bool,
+    {
+        let mut cache: alloc::vec::Vec<Option<bool>> = alloc::vec![None; self.nodes().len()];
+        let mut scratch: alloc::vec::Vec<EvalFrame> =
+            alloc::vec![EvalFrame::EMPTY; self.required_scratch_len()];
+        self.evaluate_memoized_with_scratch(&mut scratch, &mut cache, evaluate_leaf)
+    }
+
     /// Evaluates the gate iteratively using a fixed stack buffer (`HARD_STACK_CAP = 64`).
     ///
     /// Strict left-to-right short-circuiting applies to `And`, `Or`, `Nand`, `Nor`,

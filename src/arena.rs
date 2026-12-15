@@ -235,6 +235,17 @@ where
         self.depth
     }
 
+    /// Size a caller-owned evaluation stack in a constant expression.
+    ///
+    /// # Returns
+    ///
+    /// The exact number of [`crate::EvalFrame`] entries required by this gate.
+    #[inline]
+    #[must_use]
+    pub const fn required_scratch_len(&self) -> usize {
+        crate::models::scratch_len(self.depth)
+    }
+
     /// Returns a borrowed [`GateRef`] view over this gate's validated arena.
     ///
     /// # Returns
@@ -249,6 +260,69 @@ where
             depth: self.depth,
             _leaf_marker: core::marker::PhantomData,
         }
+    }
+
+    /// Returns `true` if any node reachable from [`Self::root`] is referenced by more than one edge.
+    ///
+    /// Use this check to decide whether memoized evaluation can skip repeated subexpressions.
+    /// Unreachable nodes in the backing arena are ignored.
+    ///
+    /// # Returns
+    ///
+    /// `true` when the reachable subgraph contains at least one shared node, otherwise `false`.
+    #[must_use]
+    pub fn has_shared_nodes(&self) -> bool {
+        #[cfg(feature = "alloc")]
+        {
+            has_shared_nodes_alloc(self.nodes.as_ref(), self.root)
+        }
+        #[cfg(not(feature = "alloc"))]
+        {
+            has_shared_nodes_no_alloc(self.nodes.as_ref(), self.root)
+        }
+    }
+
+    /// Maps every leaf predicate in this arena through `map_leaf`, preserving exact topology and depth.
+    ///
+    /// # Parameters
+    ///
+    /// - `map_leaf`: fallible transform applied to each [`GateNode::Leaf`] in topological order.
+    ///
+    /// # Returns
+    ///
+    /// `Ok(OwnedGate<Q>)` with identical node indices, root, and validated depth.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the first error `E` returned by `map_leaf` and stops mapping remaining nodes.
+    #[cfg(feature = "alloc")]
+    pub fn try_map_leaves<Q, E, F>(&self, mut map_leaf: F) -> Result<OwnedGate<Q>, E>
+    where
+        F: FnMut(&P) -> Result<Q, E>,
+    {
+        let source_nodes: &[GateNode<P>] = self.nodes.as_ref();
+        let mut mapped_nodes: Vec<GateNode<Q>> = Vec::with_capacity(source_nodes.len());
+        for node in source_nodes {
+            let mapped: GateNode<Q> = match node {
+                GateNode::True => GateNode::True,
+                GateNode::False => GateNode::False,
+                GateNode::Leaf(predicate) => GateNode::Leaf(map_leaf(predicate)?),
+                GateNode::Not(child) => GateNode::Not(*child),
+                GateNode::And(left, right) => GateNode::And(*left, *right),
+                GateNode::Or(left, right) => GateNode::Or(*left, *right),
+                GateNode::Xor(left, right) => GateNode::Xor(*left, *right),
+                GateNode::Nand(left, right) => GateNode::Nand(*left, *right),
+                GateNode::Nor(left, right) => GateNode::Nor(*left, *right),
+                GateNode::Implies(left, right) => GateNode::Implies(*left, *right),
+                GateNode::Xnor(left, right) => GateNode::Xnor(*left, *right),
+            };
+            mapped_nodes.push(mapped);
+        }
+        Ok(Gate::from_validated_unchecked(
+            mapped_nodes,
+            self.root,
+            self.depth,
+        ))
     }
 
     /// Constructs a [`Gate`] from already-validated internal parts.
@@ -454,4 +528,137 @@ fn compute_depth_no_alloc<P>(
         return Err(GateError::DepthLimitExceeded { depth: root_depth, max_depth });
     }
     Ok(root_depth)
+}
+
+/// Checks whether any reachable node from `root` has more than one incoming edge (heap-backed).
+#[cfg(feature = "alloc")]
+fn has_shared_nodes_alloc<P>(nodes: &[GateNode<P>], root: NodeIndex) -> bool {
+    let Ok(root_usize): Result<usize, core::num::TryFromIntError> = usize::try_from(root.get())
+    else {
+        return false;
+    };
+    let Some(seen_len): Option<usize> = root_usize.checked_add(1) else {
+        return false;
+    };
+    let mut seen: Vec<bool> = alloc::vec![false; seen_len];
+    let Some(root_flag): Option<&mut bool> = seen.get_mut(root_usize) else {
+        return false;
+    };
+    *root_flag = true;
+    let mut stack: Vec<NodeIndex> = Vec::new();
+    stack.push(root);
+    while let Some(current) = stack.pop() {
+        let Ok(current_usize): Result<usize, core::num::TryFromIntError> =
+            usize::try_from(current.get())
+        else {
+            return false;
+        };
+        let Some(node): Option<&GateNode<P>> = nodes.get(current_usize) else {
+            return false;
+        };
+        let (first_child, second_child): (Option<NodeIndex>, Option<NodeIndex>) = node.children();
+        if let Some(child) = first_child
+            && visit_child_alloc(&mut seen, &mut stack, child)
+        {
+            return true;
+        }
+        if let Some(child) = second_child
+            && visit_child_alloc(&mut seen, &mut stack, child)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Marks `child` seen and pushes it, returning `true` when `child` was already seen.
+#[cfg(feature = "alloc")]
+fn visit_child_alloc(seen: &mut [bool], stack: &mut Vec<NodeIndex>, child: NodeIndex) -> bool {
+    let Ok(child_usize): Result<usize, core::num::TryFromIntError> = usize::try_from(child.get())
+    else {
+        return false;
+    };
+    let Some(flag): Option<&mut bool> = seen.get_mut(child_usize) else {
+        return false;
+    };
+    if *flag {
+        return true;
+    }
+    *flag = true;
+    stack.push(child);
+    false
+}
+
+/// Checks whether any reachable node from `root` has more than one incoming edge (`no_std`).
+#[cfg(not(feature = "alloc"))]
+fn has_shared_nodes_no_alloc<P>(nodes: &[GateNode<P>], root: NodeIndex) -> bool {
+    let Ok(root_usize): Result<usize, core::num::TryFromIntError> = usize::try_from(root.get())
+    else {
+        return false;
+    };
+    let mut seen: [bool; NO_ALLOC_VALIDATION_CAP] = [false; NO_ALLOC_VALIDATION_CAP];
+    let mut stack: [NodeIndex; NO_ALLOC_VALIDATION_CAP] =
+        [NodeIndex::new(0); NO_ALLOC_VALIDATION_CAP];
+    let Some(root_flag): Option<&mut bool> = seen.get_mut(root_usize) else {
+        return false;
+    };
+    *root_flag = true;
+    let Some(first_slot): Option<&mut NodeIndex> = stack.get_mut(0) else {
+        return false;
+    };
+    *first_slot = root;
+    let mut stack_len: usize = 1;
+    while let Some(top_index) = stack_len.checked_sub(1) {
+        stack_len = top_index;
+        let Some(current): Option<&NodeIndex> = stack.get(top_index) else {
+            return false;
+        };
+        let Ok(current_usize): Result<usize, core::num::TryFromIntError> =
+            usize::try_from(current.get())
+        else {
+            return false;
+        };
+        let Some(node): Option<&GateNode<P>> = nodes.get(current_usize) else {
+            return false;
+        };
+        let (first_child, second_child): (Option<NodeIndex>, Option<NodeIndex>) = node.children();
+        if let Some(child) = first_child
+            && visit_child_no_alloc(&mut seen, &mut stack, &mut stack_len, child)
+        {
+            return true;
+        }
+        if let Some(child) = second_child
+            && visit_child_no_alloc(&mut seen, &mut stack, &mut stack_len, child)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Marks `child` seen and pushes it onto the fixed stack, returning `true` if already seen.
+#[cfg(not(feature = "alloc"))]
+fn visit_child_no_alloc(
+    seen: &mut [bool],
+    stack: &mut [NodeIndex],
+    stack_len: &mut usize,
+    child: NodeIndex,
+) -> bool {
+    let Ok(child_usize): Result<usize, core::num::TryFromIntError> = usize::try_from(child.get())
+    else {
+        return false;
+    };
+    let Some(flag): Option<&mut bool> = seen.get_mut(child_usize) else {
+        return false;
+    };
+    if *flag {
+        return true;
+    }
+    *flag = true;
+    let Some(slot): Option<&mut NodeIndex> = stack.get_mut(*stack_len) else {
+        return false;
+    };
+    *slot = child;
+    *stack_len = stack_len.saturating_add(1);
+    false
 }

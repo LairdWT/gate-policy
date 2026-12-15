@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-15
+
+### Added
+
+- Allocation-free `#![no_std]` memoized trace evaluators: `Gate::evaluate_trace_memoized_with_scratch`, `Policy::select_first_trace_memoized_with_scratch`, and `Policy::select_all_trace_memoized_with_scratch`.
+- Fallible trace evaluators: `Gate::try_evaluate_trace_with_scratch` and `Policy::try_select_first_trace_with_scratch` for short-circuiting typed leaf errors with trace capture.
+- Arena and node introspection helpers: `const fn GateNode::as_leaf`, `const fn GateNode::children`, `Gate::has_shared_nodes`, and `OwnedGate::try_map_leaves` (under `alloc`, available on any `Gate` storage).
+- Fallback-aware and truncation-safe leaf blame helpers: `Policy::blame_leaf` (returns `None` on `SelectionSource::Fallback`), `SliceTraceSink::blame_leaf`, and `FixedTraceSink::blame_leaf` (return `None` when truncated).
+
+## [1.2.0] - 2026-12-12
+
+- Added allocation-free memoized gate evaluation and ordered first-match, first-match with source, and all-match selection. Each has a fallible callback variant.
+- Added `GateError::CacheCapacityExceeded` for undersized caller caches. Both buffers are checked before any callback runs.
+- Routed `Gate::evaluate_memoized` through the same evaluator. Existing ordinary, traced and const evaluation retain their callback behavior.
+
+## [1.1.0] - 2026-12-12
+
+- Added `Gate::evaluate_memoized` under `alloc` to bound evaluation work on shared subexpressions.
+- Added `const fn required_scratch_len() -> usize` to gates and policies for exact frame arrays on stable Rust.
+
 ## [1.0.0] - 2026-12-12
 
 ### Changed

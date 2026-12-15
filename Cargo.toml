@@ -1,11 +1,12 @@
 [package]
 name = "gate-policy"
-version = "1.0.0"
+version = "1.3.0"
 edition = "2024"
 rust-version = "1.95.0"
 license = "MIT OR Apache-2.0"
 description = "Composable no_std boolean gate arenas and deterministic typed selection policies."
 readme = "README.md"
+include = ["src/**", "benches/**", "tests/**", "LICENSE-*", "README.md", "CHANGELOG.md", "clippy.toml", "rustfmt.toml"]
 repository = "https://github.com/LairdWT/gate-policy"
 homepage = "https://github.com/LairdWT/gate-policy"
 documentation = "https://docs.rs/gate-policy"
